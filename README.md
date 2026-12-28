@@ -2,7 +2,22 @@
 
 Porygon-Z is a self-hosted Discord bot written in Rust. Queue YouTube videos or local audio in a voice channel, or search for images with `p!image`. Each server has its own queue. Image search uses Bing Images with Openverse as a backup and requires no API key.
 
-If the bot is already in your server, type `p!help` in a text channel. To host your own instance, follow the [Windows](#first-run-on-windows) or [Linux](#linux-vm) instructions below. You need your own Discord bot token.
+If your server is approved, type `p!help` in a text channel. The hosted bot's [Terms of Service](TERMS.md) and [Privacy Policy](PRIVACY.md) describe usage and data handling. To host your own instance, follow the [Windows](#first-run-on-windows) or [Linux](#linux-vm) instructions below. You need your own Discord bot token.
+
+## Approve a server
+
+Installing the bot and approving a server are separate steps. Until approval, the bot ignores every command in that server. Only the Discord application owner (the team owner for a team app) can approve a server. From that account, send the bot a **direct message** with one of these formats, replacing the example link.
+
+```text
+p!whitelist https://discord.gg/INVITE_CODE
+p!whitelist https://discord.com/channels/SERVER_ID/CHANNEL_ID
+```
+
+You can also copy a server invite in the `https://discord.com/invite/INVITE_CODE` format. An active invite is resolved through Discord. A copied channel link identifies the entire server, even if you copied a link to a specific message. The bot confirms the server ID privately. Try `p!ping` in that server. Anyone there with channel access can then use commands, subject to the usual voice checks.
+
+New installations start with an empty whitelist. Keep a single process and a persistent, writable data directory. The Windows launcher uses `%LOCALAPPDATA%\Porygon-Z`. Compose mounts `.porygon-z` at `/data`. Set `PORYGON_DATA_DIR` to choose a different location. The per-application JSON file holds approved server IDs. Keep it out of Git.
+
+To migrate a **private** bot with existing trusted servers, start the binary once with `--seed-private-servers` before its first normal run. Only a missing whitelist can be initialized this way. Return to normal startup afterward. Restarts never add servers to an existing whitelist.
 
 ## First run on Windows
 
@@ -13,7 +28,7 @@ Extract the entire ZIP before launching. If you're building from source, install
 3. Give the bot **View Channel**, **Send Messages**, **Embed Links**, **Connect** and **Speak** in the relevant channels. Use a regular voice channel for the first test.
 4. Before changing an existing bot's token, stop the old process using that application. **Reset Token invalidates the old credential.** Only reset the token on the application you mean to switch. Keep the new token private.
 5. Double-click **Start.cmd**. Enter the raw bot token at the hidden local prompt. Discord must confirm the application name before the launcher saves a newly entered token. If Discord reports that Message Content Intent is disabled, the launcher tells you where to enable it. A failed check leaves any saved credential unchanged.
-6. Leave the window open. When the console shows `Ready for p!help`, try the commands below. Ctrl+C stops the bot.
+6. Leave the window open. When the console shows `Ready for p!help`, [approve your server](#approve-a-server) and try the commands below. Ctrl+C stops the bot.
 
 The launcher stores the credential encrypted for your Windows account at `%LOCALAPPDATA%\Porygon-Z\bot.dpapi`, outside this repository. Run `Start.cmd -NewToken` to replace the saved credential. `Start.cmd -Update` refreshes yt-dlp and Deno and runs a check without logging in. An existing `DISCORD_TOKEN_FILE` or `DISCORD_TOKEN` environment variable takes precedence over a saved token.
 
@@ -33,7 +48,7 @@ The launcher stores the credential encrypted for your Windows account at `%LOCAL
 | `p!stop` | Clears the queue and leaves voice. |
 | `p!help` | Shows a short command reference. |
 
-Aliases include `p!p`, `p!q`, `p!np`, `p!s`, `p!img`, `p!i` and `p!leave`. Anyone in the same voice channel can control that server's queue. Commands from bots, webhooks and private messages are ignored.
+Aliases include `p!p`, `p!q`, `p!np`, `p!s`, `p!img`, `p!i` and `p!leave`. Anyone in the same voice channel can control that server's queue. Commands from bots and webhooks are ignored. Only the owner's whitelist command works in DMs.
 
 ## Playback and search limits
 
@@ -60,7 +75,7 @@ The VM helper validates a new token with Discord before replacing a saved one. T
 
 ## Troubleshooting
 
-- **No command response**. Confirm the bot is online, Message Content Intent is enabled, and the bot can view and send messages in that server channel.
+- **No command response**. Confirm the bot is online, the server is [approved](#approve-a-server), Message Content Intent is enabled, and the bot can view and send messages in that server channel.
 - **No sound**. Join voice first, check Connect and Speak, then run `p!test`. If the tone works, the voice connection works. Try a local file to isolate an upstream playback issue.
 - **Playback starts and cuts out**. Check the version printed when the bot connects. From 0.2.2, the player can buffer up to 8 MiB per active YouTube track and lets yt-dlp retry transient download failures up to three times. If the transfer fails, the console and, on Windows, `playback.log` report the stage, elapsed time, bytes received, expected size when known, and any recognized HTTP or operating system error code. The log holds the last failed transfer only. It omits video titles, links and credentials.
 - **YouTube alone fails**. Run `Check.cmd` and check the version in `build.log`. Close older consoles with Ctrl+C and reopen `Start.cmd` to load the new build. An HTTP 403 means the provider refused access. Sign-in and regional restrictions can also prevent playback. If the format is unavailable, try `Start.cmd -Update`. A passing offline check cannot confirm that a particular video or hosting IP works.

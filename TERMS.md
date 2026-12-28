@@ -9,7 +9,7 @@ These terms apply to the hosted Porygon-Z Discord bot (application ID `116823915
 Porygon-Z plays audio in voice channels, manages a shared queue for each server and searches for images. Use `p!help` to see the commands.
 
 - You must meet Discord's age and eligibility requirements and follow its [Terms of Service](https://discord.com/terms), [Community Guidelines](https://discord.com/guidelines) and your server's rules.
-- Install the bot only on servers where you have permission. Server administrators decide which channels it can access and can remove it at any time.
+- Install the bot only on servers where you have permission. The operator must approve each server before commands work. Server administrators decide which channels the bot can access and can remove it at any time.
 - People in the same voice channel can control playback, including skipping tracks and clearing the shared queue. Use those controls with consideration for other listeners.
 - Keep sensitive information out of commands. Other people in the channel may see your requests and the bot's replies. The [Privacy Policy](PRIVACY.md) explains how the bot handles data.
 

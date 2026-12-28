@@ -9,7 +9,7 @@ export PORYGON_UID="$(id -u)" PORYGON_GID="$(id -g)"
 export PORYGON_TOKEN_PATH=./discord.token
 umask 077
 docker compose version >/dev/null
-mkdir -p media
+mkdir -p media .porygon-z
 case "${1:-start}" in
     check) docker compose build; exit 0 ;;
     logs) docker compose logs -f --tail=60; exit 0 ;;

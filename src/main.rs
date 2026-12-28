@@ -2,6 +2,7 @@ mod audio;
 mod discord;
 mod images;
 mod player;
+mod whitelist;
 mod youtube;
 
 use audio::Audio;
@@ -20,8 +21,10 @@ use std::{
     collections::HashMap, env, fs, path::Path, process::ExitCode, sync::Arc, time::Duration,
 };
 use tokio::sync::{Mutex, mpsc};
+use whitelist::{Access, Route};
 
 struct Bot {
+    access: Access,
     manager: Arc<Songbird>,
     players: Mutex<HashMap<GuildId, mpsc::Sender<Action>>>,
     audio: Audio,
@@ -75,8 +78,21 @@ impl EventHandler for Bot {
         if msg.author.bot || msg.webhook_id.is_some() {
             return;
         }
-        let Some(guild) = msg.guild_id else { return };
         let reply = msg.channel_id;
+        // Authorize before parsing, fetching media, joining voice or reporting an error.
+        let guild = match self
+            .access
+            .route(msg.guild_id, msg.author.id, &msg.content)
+            .await
+        {
+            Route::Ignore => return,
+            Route::Approve(link) => {
+                let response = self.access.approve(&ctx.http, link).await;
+                send_text(&ctx.http, reply, response).await;
+                return;
+            }
+            Route::Server(id) => id,
+        };
         let result = match parse(&msg.content) {
             Ok(None) => return,
             Err(error) => error.to_owned(),
@@ -162,15 +178,18 @@ async fn run() -> Result<(), &'static str> {
         );
         return Ok(());
     }
-    if mode.is_some() {
-        return Err("Supported options are --check and --verify-app.");
+    let seed = mode.as_deref() == Some("--seed-private-servers");
+    if mode.is_some() && !seed {
+        return Err("Supported options are --check, --verify-app and --seed-private-servers.");
     }
     let token = token()?;
+    let access = Access::open(&Http::new(&token), seed).await?;
     if let Err(reason) = youtube::check_tools().await {
         eprintln!("{reason} Local and image commands are still available.");
     }
     let manager = Songbird::serenity();
     let handler = Bot {
+        access,
         manager: manager.clone(),
         players: Mutex::default(),
         audio,
@@ -180,6 +199,7 @@ async fn run() -> Result<(), &'static str> {
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_VOICE_STATES
         | GatewayIntents::GUILD_MESSAGES
+        | GatewayIntents::DIRECT_MESSAGES
         | GatewayIntents::MESSAGE_CONTENT;
     let mut client = Client::builder(token, intents)
         .event_handler(handler)

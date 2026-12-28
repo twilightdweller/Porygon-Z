@@ -6,7 +6,9 @@ This policy covers the hosted Porygon-Z Discord bot (application ID `11682391520
 
 ## What the bot receives
 
-**Server messages.** Discord sends the bot messages from channels it can access. It checks message text for the `p!` prefix to recognize commands. It ignores direct messages, webhooks and messages from bots. It does not keep a separate archive of conversations.
+**Server messages.** Discord sends the bot messages from channels it can access. It checks message text for the `p!` prefix and processes commands only in approved servers. It ignores webhooks and messages from bots. It does not keep a separate archive of conversations.
+
+**Server approvals.** Discord delivers direct messages to the bot. Only the application owner's `p!whitelist` command is processed in DMs. The bot checks the sender's Discord ID and uses the supplied server link or asks Discord to resolve an invite code. Only the approved server ID goes into the persistent whitelist on Railway. The bot does not save invite codes or DM contents in that file. Server IDs stay on the list for as long as the server is approved, including across restarts and reinstalls. Contact the operator to request removal.
 
 **Server and voice information.** The bot uses Discord user, server and channel IDs, server metadata and voice membership to reply, keep each server's queue separate, check who can control playback and leave an empty channel. It plays audio into voice channels. It does not record or transcribe people's voices.
 

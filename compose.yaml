@@ -12,10 +12,12 @@ services:
       - /tmp:rw,nosuid,nodev,size=128m
     environment:
       DISCORD_TOKEN_FILE: /run/secrets/discord_token
+      PORYGON_DATA_DIR: /data
     secrets:
       - discord_token
     volumes:
       - ./media:/app/media:ro
+      - ./.porygon-z:/data
     logging:
       options:
         max-size: "5m"

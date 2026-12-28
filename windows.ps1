@@ -82,6 +82,7 @@ if ($Check -or $Update) {
 }
 
 $folder = Join-Path $env:LOCALAPPDATA 'Porygon-Z'
+if (!$env:PORYGON_DATA_DIR) { $env:PORYGON_DATA_DIR = $folder }
 $file = Join-Path $folder 'bot.dpapi'
 $saveNew = $false
 if ($providedFile -and !$NewToken) {

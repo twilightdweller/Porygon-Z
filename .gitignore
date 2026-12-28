@@ -5,6 +5,7 @@
 *.secret
 *.token
 *.dpapi
+/.porygon-z/
 /media/*
 !/media/README.md
 /tools/

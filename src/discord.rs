@@ -1,6 +1,6 @@
 use serenity::{
     Error,
-    all::{ApplicationFlags, GatewayError, Http},
+    all::{ApplicationFlags, CurrentApplicationInfo, GatewayError, Http},
 };
 use std::time::Duration;
 
@@ -36,13 +36,17 @@ fn validate(name: &str, flags: Option<ApplicationFlags>) -> Result<(), &'static 
 }
 
 // A read-only check for first-time setup. Never print the credential or an HTTP body.
-pub async fn verify(token: &str) -> Result<(), &'static str> {
-    let api = Http::new(token);
+pub async fn application(api: &Http) -> Result<CurrentApplicationInfo, &'static str> {
     let app = tokio::time::timeout(Duration::from_secs(20), api.get_current_application_info())
         .await
         .map_err(|_| CONNECTION)?
         .map_err(reason)?;
     validate(&app.name, app.flags)?;
+    Ok(app)
+}
+
+pub async fn verify(token: &str) -> Result<(), &'static str> {
+    application(&Http::new(token)).await?;
     println!("Discord confirmed the Porygon-Z application.");
     Ok(())
 }

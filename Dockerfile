@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV PATH="/opt/resolver/bin:$PATH" HOME=/tmp
 COPY --from=build /src/target/release/porygon-z /usr/local/bin/porygon-z
 WORKDIR /app
+RUN install -d -m 0700 -o node -g node /app/.porygon-z
 USER node
 RUN porygon-z --check
 ENTRYPOINT ["/usr/local/bin/porygon-z"]
