@@ -1,0 +1,93 @@
+use crate::Source;
+
+pub const HELP: &str = "Join a voice channel, then use **p!play** with a YouTube link or search.\n\
+**p!queue** · **p!now** · **p!pause** · **p!resume** · **p!skip** · **p!stop** (clear and leave)\n\
+**p!local** lists shared files. **p!local rain.wav** plays one. **p!test** plays a short tone.\n\
+**p!image red panda** shows a preview and a Google Images link. **p!image #2 red panda** selects the second result.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Ping,
+    Image { query: String, index: usize },
+    List,
+    Add(Source),
+    Queue,
+    Now,
+    Skip,
+    Stop,
+    Pause,
+    Resume,
+}
+
+pub fn parse(message: &str) -> Result<Option<Command>, &'static str> {
+    let Some(body) = message.strip_prefix("p!") else {
+        return Ok(None);
+    };
+    let (name, rest) = body
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((body.trim(), ""));
+    let rest = rest.trim();
+    if rest.chars().count() > 500 || rest.chars().any(char::is_control) {
+        return Err("Use one line of up to 500 characters.");
+    }
+    let cmd = match name.to_ascii_lowercase().as_str() {
+        "help" | "" => Command::Help,
+        "ping" => Command::Ping,
+        "play" | "p" => Command::Add(Source::youtube(rest)?),
+        "local" if rest.is_empty() => Command::List,
+        "local" => Command::Add(Source::Local(rest.to_owned())),
+        "test" => Command::Add(Source::Tone),
+        "queue" | "q" => Command::Queue,
+        "now" | "np" => Command::Now,
+        "pause" => Command::Pause,
+        "resume" => Command::Resume,
+        "skip" | "s" => Command::Skip,
+        "stop" | "leave" | "disconnect" => Command::Stop,
+        "image" | "img" | "i" => {
+            let (index, query) = match rest.split_once(' ') {
+                Some((n, q)) if n.starts_with('#') => {
+                    let n = n[1..]
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=10).contains(n))
+                        .ok_or("Choose a result from #1 to #10.")?;
+                    (n - 1, q.trim())
+                }
+                _ => (0, rest),
+            };
+            if query.is_empty() || query.chars().count() > 120 {
+                return Err("Try p!image red panda. Use up to 120 characters.");
+            }
+            Command::Image {
+                query: query.to_owned(),
+                index,
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(cmd))
+}
+
+// Keep untrusted titles on one line and disable markdown links and mentions.
+// The HTTP layer also disables Discord's mention parsing.
+pub fn safe_text(s: &str) -> String {
+    s.chars()
+        .take(84)
+        .map(|c| match c {
+            '@' => '＠',
+            '.' => '·',
+            '<' | '>' | '[' | ']' | '*' | '_' | '`' | '~' | '|' | '\\' => ' ',
+            c if c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                ' '
+            }
+            c => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}

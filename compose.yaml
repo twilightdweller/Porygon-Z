@@ -1,0 +1,25 @@
+services:
+  porygon-z:
+    build: .
+    restart: unless-stopped
+    init: true
+    user: "${PORYGON_UID:-1000}:${PORYGON_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m
+    environment:
+      DISCORD_TOKEN_FILE: /run/secrets/discord_token
+    secrets:
+      - discord_token
+    volumes:
+      - ./media:/app/media:ro
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "2"
+secrets:
+  discord_token:
+    file: "${PORYGON_TOKEN_PATH:-./discord.token}"

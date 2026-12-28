@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+*.log
+*.secret
+*.token
+*.dpapi
+/media/*
+!/media/README.md
+/tools/
+/target/
