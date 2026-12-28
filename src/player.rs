@@ -15,7 +15,7 @@ use songbird::{
 };
 use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::{Instant, timeout},
 };
 
@@ -23,7 +23,12 @@ pub struct Action {
     pub command: Command,
     pub author: UserId,
     pub reply: ChannelId,
+    pub response: oneshot::Sender<ActionResult>,
 }
+
+// None means loading started. The player announces the outcome in the request
+// channel, even if a queued track starts after the interaction has expired.
+type ActionResult = Result<Option<String>, &'static str>;
 
 // A fresh receiver per track makes late callbacks after a skip harmless.
 struct Finished(mpsc::UnboundedSender<bool>, bool);
@@ -98,9 +103,9 @@ impl Player {
             tokio::select! {
                 action = commands.recv() => {
                     let Some(action) = action else { self.leave().await; break };
-                    let reply = action.reply;
-                    if let Err(msg) = self.execute(action).await {
-                        self.notify(reply, msg);
+                    if !action.response.is_closed() {
+                        let result = self.execute(action.command, action.author, action.reply).await;
+                        let _ = action.response.send(result);
                     }
                 }
                 update = self.job.wait() => self.update(update).await,
@@ -156,14 +161,14 @@ impl Player {
             >= 60
     }
 
-    async fn execute(&mut self, action: Action) -> Result<(), &'static str> {
-        let Action {
-            command,
-            author,
-            reply,
-        } = action;
+    async fn execute(
+        &mut self,
+        command: Command,
+        author: UserId,
+        reply: ChannelId,
+    ) -> ActionResult {
         let channel = self.queue.check(self.user_channel(author))?;
-        match command {
+        let message = match command {
             Command::Add(source) => {
                 if let Source::Local(name) = &source {
                     local_path(Path::new("media"), name)?;
@@ -193,13 +198,11 @@ impl Player {
                 )?;
                 if position == 0 {
                     self.load_front();
-                } else {
-                    self.notify(reply, format!("Queued at position {position}."));
+                    return Ok(None);
                 }
+                format!("Queued at position {position}.")
             }
-            Command::Queue | Command::Now => {
-                self.notify(reply, self.queue.describe(command == Command::Queue))
-            }
+            Command::Queue | Command::Now => self.queue.describe(command == Command::Queue),
             Command::Pause => {
                 let Job::Live(handle, ..) = &self.job else {
                     return Err("Nothing is playing.");
@@ -210,49 +213,48 @@ impl Player {
                     return Err("That track already ended.");
                 }
                 self.changed = Instant::now();
-                self.notify(reply, "Paused.");
+                "Paused.".into()
             }
             Command::Resume => {
                 if let Job::Limited(until) = &self.job
                     && *until > Instant::now()
                 {
-                    self.notify(
-                        reply,
-                        format!(
-                            "Try again in {} seconds.",
-                            until.duration_since(Instant::now()).as_secs() + 1
-                        ),
-                    );
-                    return Ok(());
+                    return Ok(Some(format!(
+                        "Try again in {} seconds.",
+                        until.duration_since(Instant::now()).as_secs() + 1
+                    )));
                 }
                 if self.queue.resume()? == State::Loading {
                     self.load_front();
-                } else if let Job::Live(handle, ..) = &self.job {
-                    if handle.play().is_err() {
-                        self.advance();
-                        return Err("That track already ended.");
-                    }
-                    self.changed = Instant::now();
-                    self.notify(reply, "Resumed.");
+                    return Ok(None);
                 }
+                let Job::Live(handle, ..) = &self.job else {
+                    return Err("Nothing is paused.");
+                };
+                if handle.play().is_err() {
+                    self.advance();
+                    return Err("That track already ended.");
+                }
+                self.changed = Instant::now();
+                "Resumed.".into()
             }
             Command::Skip => {
                 if self.queue.current().is_none() {
                     return Err("The queue is empty.");
                 }
                 self.advance();
-                self.notify(reply, "Skipped.");
+                "Skipped.".into()
             }
             Command::Stop => {
                 if self.queue.voice().is_none() {
                     return Err("I'm not in voice.");
                 }
                 self.leave().await;
-                self.notify(reply, "Cleared the queue and left voice.");
+                "Cleared the queue and left voice.".into()
             }
-            _ => return Err("Use p!help to see the commands."),
-        }
-        Ok(())
+            _ => return Err("Use /help to see the commands."),
+        };
+        Ok(Some(message))
     }
 
     fn load_front(&mut self) {
@@ -303,7 +305,7 @@ impl Player {
                 self.job = Job::Limited(deadline);
                 self.queue.limited();
                 self.changed = Instant::now();
-                self.notify(reply, "YouTube is limiting requests. The queue is paused. Use p!resume in a minute or p!skip.");
+                self.notify(reply, "YouTube is limiting requests. The queue is paused. Use /resume in a minute or /skip.");
             }
             Update::Loaded(Err(Failure::Skip(reason))) => {
                 self.notify(reply, reason);
@@ -319,7 +321,7 @@ impl Player {
                     self.job = Job::Limited(deadline);
                     self.queue.limited();
                     self.changed = Instant::now();
-                    self.notify(reply, "YouTube paused the stream due to a rate limit. Use p!resume in a minute to restart the track or p!skip.");
+                    self.notify(reply, "YouTube paused the stream due to a rate limit. Use /resume in a minute to restart the track or /skip.");
                     return;
                 }
                 if let Some(Failure::Skip(reason)) = failure {

@@ -91,7 +91,7 @@ if ($providedFile -and !$NewToken) {
     $env:DISCORD_TOKEN = $providedToken
 } else {
     if ($NewToken -or !(Test-Path -LiteralPath $file)) {
-        Write-Host 'Open Porygon-Z in the Discord Developer Portal. Enable Message Content Intent on the Bot page.'
+        Write-Host 'Message Content Intent is optional for slash commands and required for p! server commands.'
         $secret = Read-Host 'Paste the Porygon-Z bot token here (hidden input)' -AsSecureString
         if ($secret.Length -eq 0) { throw 'No token supplied.' }
         $saveNew = $true

@@ -15,7 +15,7 @@ impl Source {
             .and_then(|s| s.strip_suffix('>'))
             .unwrap_or(raw);
         if raw.is_empty() || raw.starts_with('-') || raw.chars().any(char::is_control) {
-            return Err("Try p!play followed by a YouTube link or search.");
+            return Err("Enter a YouTube link or search terms.");
         }
         let lower = raw.to_ascii_lowercase();
         let url = lower
@@ -143,7 +143,7 @@ pub fn catalog(root: &Path) -> Vec<String> {
 }
 
 pub fn local_path(root: &Path, name: &str) -> Result<PathBuf, &'static str> {
-    let missing = "No such shared file. Use p!local for the list.";
+    let missing = "No such shared file. Use /local for the list.";
     let root = root.canonicalize().map_err(|_| missing)?;
     let file = catalog(&root)
         .into_iter()

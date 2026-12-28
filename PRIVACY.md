@@ -6,7 +6,9 @@ This policy covers the hosted Porygon-Z Discord bot (application ID `11682391520
 
 ## What the bot receives
 
-**Server messages.** Discord sends the bot messages from channels it can access. It checks message text for the `p!` prefix and processes commands only in approved servers. It ignores webhooks and messages from bots. It does not keep a separate archive of conversations.
+**Server commands.** Discord sends the bot slash commands with their options and the user, channel and server information needed to respond. For `p!` commands, the bot checks messages from channels it can access for the prefix. It ignores webhooks and messages from bots. It does not keep a separate archive of conversations.
+
+The bot runs commands only in approved servers. In other servers, it ignores prefix commands and responds privately to slash commands with an access notice. It does not send those requests to media providers.
 
 **Server approvals.** Discord delivers direct messages to the bot. Only the application owner's `p!whitelist` command is processed in DMs. The bot checks the sender's Discord ID and uses the supplied server link or asks Discord to resolve an invite code. Only the approved server ID goes into the persistent whitelist on Railway. The bot does not save invite codes or DM contents in that file. Server IDs stay on the list for as long as the server is approved, including across restarts and reinstalls. Contact the operator to request removal.
 
@@ -32,7 +34,7 @@ The bot does not add Discord user IDs to media searches. Information you put in 
 
 ## Your choices and requests
 
-While you are in the same voice channel as the bot, send `p!stop` in a text channel it can read to clear the shared queue and disconnect it. You can delete your own Discord messages or ask a moderator to remove the bot's replies. Server administrators can restrict the bot's permissions or remove it.
+While you are in the same voice channel as the bot, use `/stop` or `p!stop` to clear the shared queue and disconnect it. You can delete your own Discord messages or ask a moderator to remove the bot's replies. Server administrators can restrict the bot's permissions or remove it.
 
 To ask about, access, correct or delete data the operator controls, send a Discord direct message to `@kinghaz`. Include only enough detail to locate the entry, such as a message link and approximate time. If needed, send a friend request first. Never send passwords, bot tokens or identity documents. Do not put private requests in public GitHub issues.
 

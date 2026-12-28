@@ -1,6 +1,6 @@
 use crate::discord;
 use serenity::{
-    all::{GuildId, Http, UserId},
+    all::{CurrentApplicationInfo, GuildId, Http, UserId},
     http::GuildPagination,
 };
 use std::{
@@ -123,8 +123,11 @@ async fn private_snapshot(api: &Http) -> Result<BTreeSet<GuildId>, &'static str>
 }
 
 impl Access {
-    pub async fn open(api: &Http, seed: bool) -> Result<Self, &'static str> {
-        let app = discord::application(api).await?;
+    pub async fn open(
+        api: &Http,
+        app: CurrentApplicationInfo,
+        seed: bool,
+    ) -> Result<Self, &'static str> {
         // A team application has a synthetic owner account. Its actual owner
         // is the user identified by the team's owner_user_id.
         let owner = match app.team {
@@ -181,6 +184,12 @@ impl Access {
         })
     }
 
+    // Both message commands and interactions must pass this check before execution.
+    pub async fn approved_server(&self, guild: Option<GuildId>) -> Option<GuildId> {
+        let id = guild?;
+        self.servers.read().await.contains(&id).then_some(id)
+    }
+
     pub async fn route<'a>(
         &self,
         guild: Option<GuildId>,
@@ -198,14 +207,9 @@ impl Access {
                 Route::Ignore
             };
         }
-        if let Some(guild) = guild {
-            return if self.servers.read().await.contains(&guild) {
-                Route::Server(guild)
-            } else {
-                Route::Ignore
-            };
-        }
-        Route::Ignore
+        self.approved_server(guild)
+            .await
+            .map_or(Route::Ignore, Route::Server)
     }
 
     async fn insert(&self, guild: GuildId) -> Result<bool, &'static str> {
@@ -323,6 +327,8 @@ mod tests {
             .await
             .unwrap();
         let request = format!("p!whitelist {LINK}");
+        assert_eq!(access.approved_server(None).await, None);
+        assert_eq!(access.approved_server(Some(FIRST)).await, None);
         assert_eq!(access.route(None, MEMBER, &request).await, Route::Ignore);
         assert_eq!(access.route(None, OWNER, "p!help").await, Route::Ignore);
         assert_eq!(
@@ -379,6 +385,8 @@ mod tests {
             );
             assert_eq!(access.route(Some(SECOND), MEMBER, cmd).await, Route::Ignore);
         }
+        assert_eq!(access.approved_server(Some(FIRST)).await, Some(FIRST));
+        assert_eq!(access.approved_server(Some(SECOND)).await, None);
         let restored = Access::initialize(&api, path.clone(), OWNER, true, true)
             .await
             .unwrap();
@@ -391,6 +399,56 @@ mod tests {
             Route::Ignore
         );
         assert_eq!(load(&path).unwrap().unwrap(), BTreeSet::from([FIRST]));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn slash_interactions_require_the_same_server_approval_and_channel_access() {
+        use serenity::all::{Interaction, Permissions};
+        let api = Http::new("test");
+        let path = location("slash");
+        let access = Access::initialize(&api, path.clone(), OWNER, false, true)
+            .await
+            .unwrap();
+        let event: Interaction = serde_json::from_value(serde_json::json!({
+            "type":2, "id":"123", "application_id":"456", "guild_id":FIRST,
+            "channel_id":"987", "context":0, "version":1, "locale":"en-US",
+            "member":{"user":{"id":MEMBER,"username":"tester","discriminator":"0","avatar":null},
+                      "roles":[],"deaf":false,"mute":false,"flags":0},
+            "token":"fixture","attachment_size_limit":10485760,"entitlements":[],
+            "app_permissions":"3165184",
+            "data":{"id":"111","name":"image","type":1,
+                    "options":[{"type":3,"name":"query","value":"fox"}]}
+        }))
+        .unwrap();
+        let Interaction::Command(mut request) = event else {
+            panic!("wrong event")
+        };
+        assert_eq!(request.user.id, MEMBER);
+        assert!(crate::slash::authorize(&access, &request).await.is_err());
+        access.insert(FIRST).await.unwrap();
+        assert_eq!(
+            crate::slash::authorize(&access, &request).await,
+            Ok((
+                FIRST,
+                porygon_z::Command::Image {
+                    query: "fox".into(),
+                    index: 0
+                }
+            ))
+        );
+        request.app_permissions = Some(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES);
+        assert!(crate::slash::authorize(&access, &request).await.is_err());
+        request.data.name = "ping".into();
+        request.data.options.clear();
+        assert_eq!(
+            crate::slash::authorize(&access, &request).await,
+            Ok((FIRST, porygon_z::Command::Ping))
+        );
+        request.guild_id = Some(SECOND);
+        assert!(crate::slash::authorize(&access, &request).await.is_err());
+        request.guild_id = None;
+        assert!(crate::slash::authorize(&access, &request).await.is_err());
         fs::remove_file(path).unwrap();
     }
 

@@ -1,6 +1,6 @@
 use serenity::{
     Error,
-    all::{ApplicationFlags, CurrentApplicationInfo, GatewayError, Http},
+    all::{ApplicationFlags, CurrentApplicationInfo, GatewayError, GatewayIntents, Http},
 };
 use std::time::Duration;
 
@@ -23,16 +23,25 @@ pub fn reason(error: Error) -> &'static str {
     }
 }
 
-fn validate(name: &str, flags: Option<ApplicationFlags>) -> Result<(), &'static str> {
+fn validate(name: &str) -> Result<(), &'static str> {
     if !name.trim().eq_ignore_ascii_case("Porygon-Z") {
         return Err(WRONG_APP);
     }
+    Ok(())
+}
+
+pub fn intents(flags: Option<ApplicationFlags>) -> GatewayIntents {
+    let base = GatewayIntents::GUILDS
+        | GatewayIntents::GUILD_VOICE_STATES
+        | GatewayIntents::DIRECT_MESSAGES;
     let required = ApplicationFlags::GATEWAY_MESSAGE_CONTENT
         | ApplicationFlags::GATEWAY_MESSAGE_CONTENT_LIMITED;
-    if flags.is_some_and(|enabled| !enabled.intersects(required)) {
-        return Err(MISSING_INTENT);
+    if flags.is_some_and(|enabled| enabled.intersects(required)) {
+        base | GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT
+    } else {
+        // Discord still delivers interactions and messages sent directly to the bot.
+        base
     }
-    Ok(())
 }
 
 // A read-only check for first-time setup. Never print the credential or an HTTP body.
@@ -41,13 +50,16 @@ pub async fn application(api: &Http) -> Result<CurrentApplicationInfo, &'static 
         .await
         .map_err(|_| CONNECTION)?
         .map_err(reason)?;
-    validate(&app.name, app.flags)?;
+    validate(&app.name)?;
     Ok(app)
 }
 
 pub async fn verify(token: &str) -> Result<(), &'static str> {
-    application(&Http::new(token)).await?;
+    let app = application(&Http::new(token)).await?;
     println!("Discord confirmed the Porygon-Z application.");
+    if !intents(app.flags).contains(GatewayIntents::MESSAGE_CONTENT) {
+        println!("Message Content Intent is off. Slash commands and owner DMs remain available.");
+    }
     Ok(())
 }
 
@@ -57,19 +69,33 @@ mod tests {
 
     #[test]
     fn checks_application_before_accepting_a_credential() {
-        assert_eq!(validate("other", None), Err(WRONG_APP));
-        assert_eq!(
-            validate("Porygon-Z", Some(ApplicationFlags::empty())),
-            Err(MISSING_INTENT)
-        );
-        assert!(
-            validate(
-                "Porygon-Z",
-                Some(ApplicationFlags::GATEWAY_MESSAGE_CONTENT_LIMITED)
-            )
-            .is_ok()
-        );
-        assert!(validate("porygon-z", Some(ApplicationFlags::GATEWAY_MESSAGE_CONTENT)).is_ok());
+        assert_eq!(validate("other"), Err(WRONG_APP));
+        assert!(validate("porygon-z").is_ok());
+    }
+
+    #[test]
+    fn slash_commands_and_private_approvals_do_not_require_message_content() {
+        for flags in [None, Some(ApplicationFlags::empty())] {
+            let selected = intents(flags);
+            assert!(selected.contains(
+                GatewayIntents::DIRECT_MESSAGES
+                    | GatewayIntents::GUILDS
+                    | GatewayIntents::GUILD_VOICE_STATES
+            ));
+            assert!(
+                !selected
+                    .intersects(GatewayIntents::MESSAGE_CONTENT | GatewayIntents::GUILD_MESSAGES)
+            );
+        }
+        for flag in [
+            ApplicationFlags::GATEWAY_MESSAGE_CONTENT_LIMITED,
+            ApplicationFlags::GATEWAY_MESSAGE_CONTENT,
+        ] {
+            assert!(
+                intents(Some(flag))
+                    .contains(GatewayIntents::MESSAGE_CONTENT | GatewayIntents::GUILD_MESSAGES)
+            );
+        }
     }
 
     #[test]

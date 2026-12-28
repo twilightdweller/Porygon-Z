@@ -105,7 +105,7 @@ impl Queue {
         let status = match self.state() {
             State::Loading => "Loading",
             State::Paused => "Paused",
-            State::Limited => "Waiting for p!resume",
+            State::Limited => "Waiting for /resume or p!resume",
             _ => "Playing",
         };
         let mut output = format!(

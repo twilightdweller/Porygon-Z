@@ -1,9 +1,11 @@
 use crate::Source;
 
-pub const HELP: &str = "Join a voice channel, then use **p!play** with a YouTube link or search.\n\
-**p!queue** · **p!now** · **p!pause** · **p!resume** · **p!skip** · **p!stop** (clear and leave)\n\
-**p!local** lists shared files. **p!local rain.wav** plays one. **p!test** plays a short tone.\n\
-**p!image red panda** shows a preview and a Google Images link. **p!image #2 red panda** selects the second result.";
+pub const HELP: &str = "Join voice, then use **/play** with a YouTube link or search.\n\
+**/queue** lists tracks. **/now** shows the current track.\n\
+Control playback with **/pause**, **/resume** and **/skip**. **/stop** clears the queue and leaves voice.\n\
+**/local** lists shared files. Supply a filename to play one. **/test** plays a short tone.\n\
+**/image** searches for a preview. Choose a result from 1 to 10. **/ping** checks the bot.\n\
+You can also use **p!** commands, like **p!play** or **p!image #2 red panda**.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -28,6 +30,11 @@ pub fn parse(message: &str) -> Result<Option<Command>, &'static str> {
         .trim()
         .split_once(char::is_whitespace)
         .unwrap_or((body.trim(), ""));
+    parse_command(name, rest)
+}
+
+/// Shared validation for message arguments and Discord's structured options.
+pub fn parse_command(name: &str, rest: &str) -> Result<Option<Command>, &'static str> {
     let rest = rest.trim();
     if rest.chars().count() > 500 || rest.chars().any(char::is_control) {
         return Err("Use one line of up to 500 characters.");
@@ -58,7 +65,7 @@ pub fn parse(message: &str) -> Result<Option<Command>, &'static str> {
                 _ => (0, rest),
             };
             if query.is_empty() || query.chars().count() > 120 {
-                return Err("Try p!image red panda. Use up to 120 characters.");
+                return Err("Enter an image search of 1 to 120 characters.");
             }
             Command::Image {
                 query: query.to_owned(),
