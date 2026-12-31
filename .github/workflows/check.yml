@@ -32,7 +32,7 @@ jobs:
       - run: cargo +stable test --locked
       - name: Test offline streaming, skipping, truncated transfers and audio formats
         if: runner.os == 'Linux'
-        run: cargo +stable test --locked -- --ignored --test-threads=1 --nocapture
+        run: cargo +stable test --locked -- --ignored --skip tcgdex_live --test-threads=1 --nocapture
       - run: cargo +stable build --release --locked
   linux-container:
     runs-on: ubuntu-latest

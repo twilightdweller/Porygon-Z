@@ -21,6 +21,7 @@ The same commands are available through Discord's slash menu and the `p!` prefix
 | `/pause`, `/resume`, `/skip` | Pauses, resumes, or skips the current track. |
 | `/stop` | Cancels a pending connection or clears the queue and disconnects from voice. |
 | `/image` | Searches up to 10 results. The requester can browse previews. A link opens the original image when available or the source page otherwise. |
+| `/card` | Searches English Pokémon cards by name or TCGdex ID. The requester can browse up to 100 printings and open the full-size artwork when available. |
 | `/test` | Plays a half-second tone in voice. |
 | `/ping`, `/help` | Checks responsiveness or displays the command list. |
 
@@ -29,6 +30,8 @@ The playback message shows the requester, elapsed time, duration when available,
 The bot leaves after 60 seconds alone, 90 seconds with an empty queue or 15 minutes paused or rate-limited. During YouTube playback it skips a stalled track after two minutes without progress in either playback or incoming audio.
 
 Image replies stay in the channel by default. The optional `delete_after` setting accepts 10 to 600 seconds. The prefix equivalent is `p!image --delete 60 red panda`.
+
+Card searches use [TCGdex](https://tcgdex.dev/). `p!card Porygon-Z` searches by name, `p!card #2 Porygon-Z` opens the second result and `p!card base1-4` selects a specific printing. The slash command takes a `query` and an optional `result` number. Previews include the set, collector number, type, HP, rarity and illustrator when available.
 
 ## Server access
 

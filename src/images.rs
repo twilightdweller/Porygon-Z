@@ -173,17 +173,17 @@ enum Provider {
 }
 
 #[derive(Default)]
-struct Cooldown(Mutex<Option<Instant>>);
+pub(crate) struct Cooldown(Mutex<Option<Instant>>);
 
 impl Cooldown {
-    async fn active(&self) -> bool {
+    pub(crate) async fn active(&self) -> bool {
         self.0
             .lock()
             .await
             .is_some_and(|until| until > Instant::now())
     }
 
-    async fn extend(&self, until: Instant) {
+    pub(crate) async fn extend(&self, until: Instant) {
         let mut deadline = self.0.lock().await;
         // Concurrent replies can arrive in any order. Never shorten Retry-After.
         *deadline = (*deadline).max(Some(until));

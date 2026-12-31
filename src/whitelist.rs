@@ -466,6 +466,7 @@ mod tests {
             "p!help",
             "p!ping",
             "p!image cat",
+            "p!card Porygon-Z",
             "p!local",
             "p!test",
             "p!play song",

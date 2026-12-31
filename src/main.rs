@@ -1,4 +1,5 @@
 mod audio;
+mod cards;
 mod discord;
 mod images;
 mod ops;
@@ -49,6 +50,7 @@ struct Bot {
     health: Arc<ops::Health>,
     admin: Mutex<()>,
     audio: Audio,
+    cards: cards::Cards,
     images: Images,
     client: reqwest::Client,
 }
@@ -86,7 +88,7 @@ fn list_files() -> String {
 enum Output {
     Text(String),
     Notice(&'static str),
-    Image(Box<images::Page>, Option<u64>),
+    Preview(Box<images::Page>, Option<u64>),
     Loading,
 }
 
@@ -107,6 +109,16 @@ impl Bot {
             Command::Help => HELP.to_owned(),
             Command::Ping => "Pong.".to_owned(),
             Command::List => list_files(),
+            Command::Card { query, index } => {
+                let page = self.cards.search(&self.client, &query, index, author).await;
+                if self.access.approved_server(Some(guild)).await.is_none() {
+                    return Output::Text("Access revoked.".into());
+                }
+                return match page {
+                    Ok(page) => Output::Preview(Box::new(page), None),
+                    Err(reason) => Output::Notice(reason),
+                };
+            }
             Command::Image {
                 query,
                 index,
@@ -119,7 +131,7 @@ impl Bot {
                 if self.access.approved_server(Some(guild)).await.is_none() {
                     return Output::Text("Access revoked.".into());
                 }
-                return Output::Image(Box::new(page), delete_after);
+                return Output::Preview(Box::new(page), delete_after);
             }
             command => {
                 let (response, result) = oneshot::channel();
@@ -300,7 +312,32 @@ impl Bot {
                 .await;
             return;
         };
-        let response = if key.starts_with("image:") {
+        let response = if key.starts_with("card:") {
+            if !self.limits.lock().await.allow(guild, user, &Command::Ping) {
+                private("Please wait a few seconds before browsing again.")
+            } else {
+                match self.cards.select(key, user).await {
+                    Err(reason) => private(reason),
+                    Ok(selected) => {
+                        if button.defer(&ctx.http).await.is_err() {
+                            return;
+                        }
+                        let page = self.cards.page(&self.client, selected).await;
+                        if self.access.approved_server(Some(guild)).await.is_none() {
+                            return;
+                        }
+                        let edit = EditInteractionResponse::new()
+                            .embed(page.embed)
+                            .components(page.buttons)
+                            .allowed_mentions(CreateAllowedMentions::new());
+                        if button.edit_response(&ctx.http, edit).await.is_err() {
+                            ops::record("Could not update a card preview.");
+                        }
+                        return;
+                    }
+                }
+            }
+        } else if key.starts_with("image:") {
             if !self.limits.lock().await.allow(guild, user, &Command::Ping) {
                 private("Please wait a few seconds before browsing again.")
             } else {
@@ -430,7 +467,7 @@ impl EventHandler for Bot {
         let response = match out {
             Output::Text(text) => response.content(text),
             Output::Notice(reason) => response.content(reason),
-            Output::Image(page, delete_after) => {
+            Output::Preview(page, delete_after) => {
                 expiry = delete_after;
                 response.embed(page.embed).components(page.buttons)
             }
@@ -478,7 +515,7 @@ impl EventHandler for Bot {
                 }
             }
             Output::Text(text) => send_text(&ctx.http, reply, text).await,
-            Output::Image(page, delete_after) => {
+            Output::Preview(page, delete_after) => {
                 let request = CreateMessage::new()
                     .embed(page.embed)
                     .components(page.buttons)
@@ -577,6 +614,7 @@ async fn run() -> Result<(), &'static str> {
         admin: Mutex::new(()),
         limits: Mutex::default(),
         audio,
+        cards: cards::Cards::default(),
         images: Images::default(),
         client: http,
     };

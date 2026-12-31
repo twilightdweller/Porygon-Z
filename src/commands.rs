@@ -7,6 +7,7 @@ pub const HELP: &str = "Join voice, then use **/play** with a YouTube link or se
 Control playback with **/pause**, **/resume** and **/skip**. **/stop** clears the queue and leaves voice.\n\
 **/local** lists shared files. Supply a filename to play one. **/test** plays a short tone.\n\
 **/image** searches for a preview. Browse results 1 to 10. Set delete_after to 10-600 seconds for automatic deletion. **/ping** checks the bot.\n\
+**/card** searches English Pokémon cards by name or TCGdex ID. Try **p!card Porygon-Z** or **p!card base1-4**.\n\
 You can also use **p!** commands, like **p!play** or **p!image #2 red panda**.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +21,10 @@ pub enum LoopMode {
 pub enum Command {
     Help,
     Ping,
+    Card {
+        query: String,
+        index: usize,
+    },
     Image {
         query: String,
         index: usize,
@@ -61,6 +66,35 @@ pub fn parse_command(name: &str, rest: &str) -> Result<Option<Command>, &'static
     let cmd = match name.to_ascii_lowercase().as_str() {
         "help" | "" => Command::Help,
         "ping" => Command::Ping,
+        "card" | "tcg" => {
+            let (index, query) = match rest.strip_prefix('#') {
+                Some(s) => {
+                    let (number, query) = s
+                        .split_once(char::is_whitespace)
+                        .ok_or("Use p!card #2 followed by the card name.")?;
+                    let n = number
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=100).contains(n))
+                        .ok_or("Choose a card result from #1 to #100.")?;
+                    (n - 1, query.trim())
+                }
+                None => (0, rest),
+            };
+            if query.chars().count() > 80
+                || !query.chars().any(char::is_alphanumeric)
+                || query.contains(['|', '*'])
+                || query.contains("://")
+            {
+                return Err(
+                    "Enter a card name or TCGdex ID up to 80 characters, like Porygon-Z or base1-4.",
+                );
+            }
+            Command::Card {
+                query: query.to_owned(),
+                index,
+            }
+        }
         "play" | "p" => Command::Add(Source::youtube(rest)?),
         "playnext" => Command::PlayNext(Source::youtube(rest)?),
         "previous" => Command::Previous,

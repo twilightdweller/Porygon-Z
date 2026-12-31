@@ -168,7 +168,11 @@ impl Limits {
         }
         let media = matches!(
             command,
-            Command::Image { .. } | Command::Add(_) | Command::PlayNext(_) | Command::Previous
+            Command::Image { .. }
+                | Command::Card { .. }
+                | Command::Add(_)
+                | Command::PlayNext(_)
+                | Command::Previous
         );
         self.admit(
             guild,

@@ -42,6 +42,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("skip", "Skip the current track or cancel a pending lookup"),
     ("stop", "Clear the queue and leave voice"),
     ("image", "Search for an image preview and its source"),
+    ("card", "Find an English Pokémon card by name or TCGdex ID"),
 ];
 
 fn definition(name: &str, description: &str) -> CreateCommand {
@@ -91,6 +92,24 @@ fn definition(name: &str, description: &str) -> CreateCommand {
             "Exact filename, or leave blank to list files",
             500,
         )),
+        "card" => command
+            .add_option(
+                text(
+                    "query",
+                    "Card name or TCGdex ID, e.g. Porygon-Z or base1-4",
+                    80,
+                )
+                .required(true),
+            )
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::Integer,
+                    "result",
+                    "Printing from 1 to 100 (default 1)",
+                )
+                .min_int_value(1)
+                .max_int_value(100),
+            ),
         "image" => command
             .add_option(text("query", "What to search for", 120).required(true))
             .add_option(
@@ -127,7 +146,11 @@ fn parse(name: &str, options: &[CommandDataOption]) -> Result<Command, &'static 
     let mut expiry = None;
     for option in options {
         match (name, option.name.as_str(), &option.value) {
-            ("play" | "playnext" | "image", "query", CommandDataOptionValue::String(value))
+            (
+                "play" | "playnext" | "image" | "card",
+                "query",
+                CommandDataOptionValue::String(value),
+            )
             | ("loop", "mode", CommandDataOptionValue::String(value))
             | ("local", "file", CommandDataOptionValue::String(value))
                 if text.is_none()
@@ -147,8 +170,8 @@ fn parse(name: &str, options: &[CommandDataOption]) -> Result<Command, &'static 
             {
                 result = Some(*n)
             }
-            ("image", "result", CommandDataOptionValue::Integer(n))
-                if result.is_none() && (1..=10).contains(n) =>
+            ("image" | "card", "result", CommandDataOptionValue::Integer(n))
+                if result.is_none() && (1..=if name == "card" { 100 } else { 10 }).contains(n) =>
             {
                 result = Some(*n);
             }
@@ -156,6 +179,7 @@ fn parse(name: &str, options: &[CommandDataOption]) -> Result<Command, &'static 
         }
     }
     let args = match name {
+        "card" => format!("#{} {}", result.unwrap_or(1), text.ok_or(INVALID)?),
         "image" => format!(
             "{}#{} {}",
             expiry.map_or_else(String::new, |secs| format!("--delete {secs} ")),
@@ -193,8 +217,10 @@ pub async fn authorize(
     if !permissions.contains(Permissions::VIEW_CHANNEL | send) {
         return Err("I need permission to view and send messages in this channel.");
     }
-    if matches!(command, Command::Image { .. }) && !permissions.contains(Permissions::EMBED_LINKS) {
-        return Err("I need the Embed Links permission to show images here.");
+    if matches!(command, Command::Image { .. } | Command::Card { .. })
+        && !permissions.contains(Permissions::EMBED_LINKS)
+    {
+        return Err("I need the Embed Links permission to show previews here.");
     }
     Ok((guild, command))
 }
@@ -320,7 +346,7 @@ mod tests {
             cmd.contexts = None;
             assert!(!current(&[cmd], name, description));
         }
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 19);
         assert!(!names.contains("whitelist"));
         let image = json!(definition("image", "Search"));
         assert_eq!(image["options"][0]["required"], true);
@@ -333,6 +359,13 @@ mod tests {
     fn every_command_matches_its_prefix_equivalent() {
         for &(name, _) in COMMANDS {
             let (args, suffix) = match name {
+                "card" => (
+                    vec![
+                        option("query", json!("Porygon-Z")),
+                        option("result", json!(2)),
+                    ],
+                    " #2 Porygon-Z",
+                ),
                 "volume" => (vec![option("percent", json!(65))], " 65"),
                 "remove" => (vec![option("position", json!(1))], " 1"),
                 "loop" => (vec![option("mode", json!("queue"))], " queue"),
@@ -400,7 +433,16 @@ mod tests {
     #[test]
     fn rejects_invalid_options_and_private_or_unknown_commands() {
         let query = option("query", json!("fox"));
-        for cmd in ["whitelist", "help me", "p", "image", "play", "unknown", ""] {
+        for cmd in [
+            "whitelist",
+            "help me",
+            "p",
+            "image",
+            "card",
+            "play",
+            "unknown",
+            "",
+        ] {
             assert!(parse(cmd, &[]).is_err());
         }
         for invalid in [json!(-1), json!(0), json!(11), json!("2")] {
