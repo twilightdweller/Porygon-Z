@@ -7,7 +7,7 @@ COPY src ./src
 ARG CARGO_BUILD_JOBS=2
 RUN cargo test --release --locked && cargo build --release --locked
 
-FROM node:24-bookworm-slim
+FROM node:26-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libopus0 libssl3 python3-venv && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/resolver
