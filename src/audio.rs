@@ -6,13 +6,14 @@ use songbird::input::{
 };
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, Semaphore},
     time::{Instant, timeout},
 };
 
 #[derive(Clone)]
 pub struct Audio {
-    // Serialize stream startup across servers but allow concurrent playback.
+    // Bound expensive startup work independently of the shared provider cooldown.
+    starts: Arc<Semaphore>,
     cooldown: Arc<Mutex<Instant>>,
 }
 
@@ -22,11 +23,12 @@ pub enum Failure {
     Skip(&'static str),
 }
 
-pub type Opened = Result<(Input, String, Option<Transfer>), Failure>;
+pub type Opened = Result<(Input, String, Option<Box<Transfer>>), Failure>;
 
 impl Audio {
     pub fn new() -> Self {
         Self {
+            starts: Arc::new(Semaphore::new(2)),
             cooldown: Arc::new(Mutex::new(Instant::now())),
         }
     }
@@ -38,18 +40,33 @@ impl Audio {
                 let file = local_path(Path::new("media"), &name).map_err(Failure::Skip)?;
                 Ok((prepare(File::new(file).into()).await?, name, None))
             }
-            Source::Youtube { target, label } => {
-                let mut until = self.cooldown.lock().await;
-                if *until > Instant::now() {
-                    return Err(Failure::Wait(*until));
-                }
-                let result = youtube::open(&target, label).await;
-                if let Err(Failure::Wait(deadline)) = result {
-                    *until = deadline;
-                }
-                result
-            }
+            Source::Youtube { target, label } => self.start(youtube::open(&target, label)).await,
         }
+    }
+
+    async fn start(&self, lookup: impl Future<Output = Opened>) -> Opened {
+        let _permit = self
+            .starts
+            .acquire()
+            .await
+            .expect("startup permits remain open");
+        let until = *self.cooldown.lock().await;
+        if until > Instant::now() {
+            return Err(Failure::Wait(until));
+        }
+        let result = lookup.await;
+        if let Err(Failure::Wait(deadline)) = result {
+            self.limit_until(deadline).await;
+        }
+        result
+    }
+
+    pub async fn cooldown_seconds(&self) -> u64 {
+        self.cooldown
+            .lock()
+            .await
+            .saturating_duration_since(Instant::now())
+            .as_secs()
     }
 
     pub async fn limit_until(&self, deadline: Instant) {
@@ -112,6 +129,29 @@ mod tests {
             );
             assert!(pcm.iter().any(|v| v.unsigned_abs() > 500));
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_start_does_not_block_another_server_or_hold_cooldown() {
+        let audio = Audio::new();
+        let mut stalled = Box::pin(audio.start(std::future::pending()));
+        assert!(std::task::Poll::is_pending(&std::future::Future::poll(
+            stalled.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop())
+        )));
+        assert_eq!(audio.starts.available_permits(), 1);
+        let until = Instant::now() + Duration::from_secs(90);
+        let result = timeout(
+            Duration::from_secs(1),
+            audio.start(async { Err(Failure::Wait(until)) }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Failure::Wait(_))));
+        audio.limit_until(Instant::now()).await;
+        assert_eq!(*audio.cooldown.lock().await, until);
+        drop(stalled);
+        assert_eq!(audio.starts.available_permits(), 2);
     }
 
     #[tokio::test]

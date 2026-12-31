@@ -89,6 +89,7 @@ fn stream_command() -> Command {
         "--buffer-size", "32K", "--no-resize-buffer",
         "--downloader", "native", "--no-simulate",
         "-f", "bestaudio[ext=webm][acodec=opus][protocol=https]/bestaudio[protocol=https]/best[protocol=https]",
+        "--print", "before_dl:PZD:%(duration)s:%(id)s",
         "--print", "before_dl:PZ:%(title)j", "--print", "before_dl:PZB:%(filesize)s",
         "--output", "-",
     ]).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -98,6 +99,8 @@ fn stream_command() -> Command {
 // The player owns this handle during playback. Dropping a loading or active track
 // terminates the child, including while the decoder is blocked waiting for bytes.
 pub struct Transfer {
+    pub duration: Option<Duration>,
+    pub video: Option<String>,
     child: Box<Child>,
     report: JoinHandle<Report>,
     received: Arc<AtomicU64>,
@@ -283,19 +286,38 @@ fn classify(line: &str) -> Failure {
     )
 }
 
-async fn read_messages(stderr: impl AsyncRead + Unpin, title: oneshot::Sender<String>) -> Report {
+type TrackInfo = (String, Option<Duration>, Option<String>);
+
+async fn read_messages(
+    stderr: impl AsyncRead + Unpin,
+    title: oneshot::Sender<TrackInfo>,
+) -> Report {
     let mut lines = BufReader::new(stderr).lines();
     let mut title = Some(title);
+    let mut duration = None;
+    let mut video = None;
     let mut report = Report::default();
     while let Ok(Some(line)) = lines.next_line().await {
-        if let Some(raw) = line.strip_prefix("PZB:") {
+        if let Some(raw) = line.strip_prefix("PZD:") {
+            if let Some((seconds, id)) = raw.split_once(':') {
+                duration = seconds
+                    .parse()
+                    .ok()
+                    .and_then(|v| Duration::try_from_secs_f64(v).ok())
+                    .filter(|d| !d.is_zero());
+                let url = format!("https://www.youtube.com/watch?v={id}");
+                if allowed(&url) {
+                    video = Some(url);
+                }
+            }
+        } else if let Some(raw) = line.strip_prefix("PZB:") {
             report.expected = raw.trim().parse().ok().filter(|n| *n > 0);
         } else if let Some(raw) = line.strip_prefix("PZ:") {
             report.selected = true;
             if let Ok(text) = serde_json::from_str::<String>(raw)
                 && let Some(tx) = title.take()
             {
-                let _ = tx.send(text);
+                let _ = tx.send((text, duration, video.take()));
             }
         } else if line.starts_with("ERROR:") {
             report.error(&line);
@@ -372,6 +394,8 @@ async fn start(
     let stderr = child.stderr.take().ok_or(missing)?;
     let (tx, rx) = oneshot::channel();
     let mut transfer = Transfer {
+        duration: None,
+        video: None,
         child: Box::new(child),
         report: tokio::spawn(read_messages(stderr, tx)),
         received: Arc::new(AtomicU64::new(0)),
@@ -410,12 +434,14 @@ async fn start(
         Ok(input) => input,
         Err(err) => return Err(transfer.finish().await.unwrap_or(err)),
     };
-    let title = timeout(Duration::from_millis(250), rx)
+    let (title, duration, video) = timeout(Duration::from_millis(250), rx)
         .await
         .ok()
         .and_then(Result::ok)
-        .unwrap_or(fallback);
-    Ok((input, title, Some(transfer)))
+        .unwrap_or((fallback, None, None));
+    transfer.duration = duration;
+    transfer.video = video;
+    Ok((input, title, Some(Box::new(transfer))))
 }
 
 // An inline generated tone exercises the same CLI, pipes and demuxer without
@@ -505,11 +531,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn playback_metadata_uses_only_a_canonical_video_and_valid_duration() {
+        let (tx, rx) = oneshot::channel();
+        let source = b"PZD:125.5:Abc123_-456\nPZ:\"Title\"\n";
+        read_messages(&source[..], tx).await;
+        let (title, duration, url) = rx.await.unwrap();
+        assert_eq!(title, "Title");
+        assert_eq!(duration, Some(Duration::from_millis(125500)));
+        assert_eq!(
+            url.as_deref(),
+            Some("https://www.youtube.com/watch?v=Abc123_-456")
+        );
+        let (tx, rx) = oneshot::channel();
+        read_messages(&b"PZD:NaN:invalid\nPZ:\"Live\"\n"[..], tx).await;
+        assert_eq!(rx.await.unwrap(), ("Live".to_owned(), None, None));
+    }
+
+    #[tokio::test]
     async fn incomplete_read_preserves_the_first_error_and_removes_private_data() {
         let text = b"PZ:\"private song\"\r\nPZB:4100000\r\nERROR: \r[download] Got error: 310000 bytes read, 3790000 more expected. https://example.invalid/watch?sig=secret\nERROR: Giving up\n";
         let (tx, rx) = oneshot::channel();
         let report = read_messages(&text[..], tx).await;
-        assert_eq!(rx.await.unwrap(), "private song");
+        assert_eq!(rx.await.unwrap().0, "private song");
         assert_eq!(report.expected, Some(4100000));
         let failure = report.result(310000, true).unwrap();
         assert!(matches!(failure, Failure::Skip(TRUNCATED)));

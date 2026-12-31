@@ -1,6 +1,6 @@
 # Porygon-Z Privacy Policy
 
-Effective December 28, 2026
+Effective December 31, 2026
 
 This policy covers the hosted Porygon-Z Discord bot (application ID `1168239152068837466`), operated by `@kinghaz` on Discord. If someone else hosts a copy of the code, that operator controls how their copy handles data.
 
@@ -10,11 +10,13 @@ This policy covers the hosted Porygon-Z Discord bot (application ID `11682391520
 
 The bot runs commands only in approved servers. In other servers, it ignores prefix commands and responds privately to slash commands with an access notice. It does not send those requests to media providers.
 
-**Server approvals.** Discord delivers direct messages to the bot. Only the application owner's `p!whitelist` command is processed in DMs. The bot checks the sender's Discord ID and uses the supplied server link or asks Discord to resolve an invite code. Only the approved server ID goes into the persistent whitelist on Railway. The bot does not save invite codes or DM contents in that file. Server IDs stay on the list for as long as the server is approved, including across restarts and reinstalls. Contact the operator to request removal.
+**Server approvals.** Only the application owner can manage approvals or request administrative reports by direct message. The bot verifies the sender's Discord ID. For an invite, Discord resolves the code to a server ID. Approval files on Railway contain only approved server IDs. The bot keeps a recovery copy on the same disk and sends the owner a private Discord attachment containing the approved IDs on first connection and after changes. These files contain no invite codes, tokens or message text.
+
+Approvals persist across restarts and reinstalls until revoked. Revocation removes the server ID from both active files and ends playback. Earlier private backup messages may remain in Discord until deleted. Contact the operator to request removal, including removal from older backups.
 
 **Server and voice information.** The bot uses Discord user, server and channel IDs, server metadata and voice membership to reply, keep each server's queue separate, check who can control playback and leave an empty channel. It plays audio into voice channels. It does not record or transcribe people's voices.
 
-**Requests and replies.** Commands may contain search terms, video links or filenames. The bot uses them to find media, manage the queue and display results. People with access to the channel may see your commands, track titles, search links and previews. Avoid entering personal or confidential information.
+**Requests and replies.** Commands may contain search terms, video links or filenames. The bot uses them to find media, manage the queue and display results. People with access to the channel may see your commands, track titles, requester identity, search links and previews. Image buttons use the requesting user's ID to limit navigation. Optional timed deletion applies to the bot's reply only and requires the bot to remain online until deletion. Avoid entering personal or confidential information.
 
 ## Where data goes
 
@@ -27,9 +29,9 @@ The bot does not add Discord user IDs to media searches. Information you put in 
 
 ## What stays and for how long
 
-- The bot keeps working server and voice state in memory during operation. Queues hold up to 50 items per server. Items leave the queue when played, skipped or cleared. Restarting the process clears its memory, including queues and search results.
+- The bot keeps working server and voice state in memory during operation. Queues hold up to 50 items per server. The live queue includes requester IDs. Completed tracks can repeat when looping is enabled. The previous track stays available for replay during the voice session. Leaving voice clears that session. Temporary request counters use user and server IDs for 10-second limits and expire on subsequent requests or restart. Restarting the process clears its memory, including queues and search results.
 - The shared image cache holds up to 64 successful searches and their results in memory. Entries expire after 10 minutes and are removed on a subsequent search, eviction or restart. The bot does not maintain a persistent search history or media archive.
-- Diagnostics may include server counts, a channel ID if a reply fails, error codes, timing and transfer sizes. The bot does not write message text, search terms or playback links to its routine logs. Railway controls log retention under its hosting plan.
+- The owner can see installed server names and IDs, approval status, bot health, provider cooldowns and up to eight recent error summaries. These summaries stay in memory until replaced or the bot restarts. Diagnostics may include server counts, a channel ID if a reply fails, error codes, timing and transfer sizes. The bot does not write message text, search terms or playback links to its routine logs. Railway controls log retention under its hosting plan.
 - Discord messages can remain visible after playback stops or the bot leaves. Deleting a command does not automatically remove the bot's reply or a queued request.
 
 ## Your choices and requests

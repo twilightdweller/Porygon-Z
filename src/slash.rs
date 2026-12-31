@@ -18,6 +18,21 @@ const COMMANDS: &[(&str, &str)] = &[
         "play",
         "Play or queue a YouTube video in your voice channel",
     ),
+    (
+        "playnext",
+        "Play now if idle, or add a YouTube request ahead of other upcoming tracks",
+    ),
+    ("remove", "Remove an upcoming track by its queue number"),
+    ("shuffle", "Shuffle upcoming tracks"),
+    (
+        "loop",
+        "Repeat a track, repeat the queue or turn off looping",
+    ),
+    (
+        "previous",
+        "Replay the previous track in this voice session",
+    ),
+    ("volume", "Set playback volume for this voice session"),
     ("local", "List shared audio files or queue one by filename"),
     ("test", "Play a short test tone in your voice channel"),
     ("queue", "Show the current track and upcoming tracks"),
@@ -41,7 +56,34 @@ fn definition(name: &str, description: &str) -> CreateCommand {
             .max_length(limit)
     };
     match name {
-        "play" => {
+        "volume" => command.add_option(
+            CreateCommandOption::new(
+                CommandOptionType::Integer,
+                "percent",
+                "Playback volume from 0 to 100",
+            )
+            .min_int_value(0)
+            .max_int_value(100)
+            .required(true),
+        ),
+        "remove" => command.add_option(
+            CreateCommandOption::new(
+                CommandOptionType::Integer,
+                "position",
+                "Upcoming track number, starting at 1",
+            )
+            .min_int_value(1)
+            .max_int_value(49)
+            .required(true),
+        ),
+        "loop" => command.add_option(
+            CreateCommandOption::new(CommandOptionType::String, "mode", "What to repeat")
+                .add_string_choice("Off", "off")
+                .add_string_choice("Track", "track")
+                .add_string_choice("Queue", "queue")
+                .required(true),
+        ),
+        "play" | "playnext" => {
             command.add_option(text("query", "YouTube link or search terms", 500).required(true))
         }
         "local" => command.add_option(text(
@@ -59,6 +101,15 @@ fn definition(name: &str, description: &str) -> CreateCommand {
                 )
                 .min_int_value(1)
                 .max_int_value(10),
+            )
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::Integer,
+                    "delete_after",
+                    "Delete this result after 10 to 600 seconds (optional)",
+                )
+                .min_int_value(10)
+                .max_int_value(600),
             ),
         _ => command,
     }
@@ -73,15 +124,28 @@ fn parse(name: &str, options: &[CommandDataOption]) -> Result<Command, &'static 
     }
     let mut text = None;
     let mut result = None;
+    let mut expiry = None;
     for option in options {
         match (name, option.name.as_str(), &option.value) {
-            ("play" | "image", "query", CommandDataOptionValue::String(value))
+            ("play" | "playnext" | "image", "query", CommandDataOptionValue::String(value))
+            | ("loop", "mode", CommandDataOptionValue::String(value))
             | ("local", "file", CommandDataOptionValue::String(value))
                 if text.is_none()
                     && !value.trim().is_empty()
                     && !value.chars().any(char::is_control) =>
             {
                 text = Some(value.trim());
+            }
+            ("image", "delete_after", CommandDataOptionValue::Integer(n))
+                if expiry.is_none() && (10..=600).contains(n) =>
+            {
+                expiry = Some(*n)
+            }
+            ("remove", "position", CommandDataOptionValue::Integer(n))
+            | ("volume", "percent", CommandDataOptionValue::Integer(n))
+                if result.is_none() =>
+            {
+                result = Some(*n)
             }
             ("image", "result", CommandDataOptionValue::Integer(n))
                 if result.is_none() && (1..=10).contains(n) =>
@@ -92,8 +156,14 @@ fn parse(name: &str, options: &[CommandDataOption]) -> Result<Command, &'static 
         }
     }
     let args = match name {
-        "image" => format!("#{} {}", result.unwrap_or(1), text.ok_or(INVALID)?),
-        "play" => text.ok_or(INVALID)?.to_owned(),
+        "image" => format!(
+            "{}#{} {}",
+            expiry.map_or_else(String::new, |secs| format!("--delete {secs} ")),
+            result.unwrap_or(1),
+            text.ok_or(INVALID)?
+        ),
+        "remove" | "volume" => result.ok_or(INVALID)?.to_string(),
+        "play" | "playnext" | "loop" => text.ok_or(INVALID)?.to_owned(),
         _ => text.unwrap_or_default().to_owned(),
     };
     parse_command(name, &args)?.ok_or(INVALID)
@@ -250,7 +320,7 @@ mod tests {
             cmd.contexts = None;
             assert!(!current(&[cmd], name, description));
         }
-        assert_eq!(names.len(), 12);
+        assert_eq!(names.len(), 18);
         assert!(!names.contains("whitelist"));
         let image = json!(definition("image", "Search"));
         assert_eq!(image["options"][0]["required"], true);
@@ -263,7 +333,10 @@ mod tests {
     fn every_command_matches_its_prefix_equivalent() {
         for &(name, _) in COMMANDS {
             let (args, suffix) = match name {
-                "play" => (
+                "volume" => (vec![option("percent", json!(65))], " 65"),
+                "remove" => (vec![option("position", json!(1))], " 1"),
+                "loop" => (vec![option("mode", json!("queue"))], " queue"),
+                "play" | "playnext" => (
                     vec![option("query", json!("search words"))],
                     " search words",
                 ),
@@ -291,9 +364,37 @@ mod tests {
             parse("image", &[option("query", json!("#2 pencils"))]),
             Ok(Command::Image {
                 query: "#2 pencils".into(),
-                index: 0
+                index: 0,
+                delete_after: None
             })
         );
+    }
+
+    #[test]
+    fn image_expiry_and_numbers_remain_typed() {
+        let query = option("query", json!("red panda"));
+        assert_eq!(
+            parse(
+                "image",
+                &[
+                    query.clone(),
+                    option("delete_after", json!(30)),
+                    option("result", json!(2))
+                ]
+            ),
+            porygon_z::parse("p!image --delete 30 #2 red panda").map(Option::unwrap)
+        );
+        for seconds in [json!(9), json!(601), json!("60")] {
+            assert!(parse("image", &[query.clone(), option("delete_after", seconds)]).is_err());
+        }
+        for (command, arg, n) in [
+            ("volume", "percent", 101),
+            ("volume", "percent", -1),
+            ("remove", "position", 0),
+            ("remove", "position", 50),
+        ] {
+            assert!(parse(command, &[option(arg, json!(n))]).is_err());
+        }
     }
 
     #[test]

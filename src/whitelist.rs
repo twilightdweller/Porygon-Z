@@ -26,6 +26,11 @@ pub enum Route<'a> {
     Ignore,
     Server(GuildId),
     Approve(&'a str),
+    Revoke(&'a str),
+    Whitelist,
+    Servers,
+    Status,
+    Diagnostics,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -101,6 +106,49 @@ fn save(path: &Path, ids: &BTreeSet<GuildId>) -> io::Result<()> {
     Ok(())
 }
 
+fn mirror(path: &Path) -> PathBuf {
+    path.with_extension("backup.json")
+}
+fn sent(path: &Path) -> PathBuf {
+    path.with_extension("sent")
+}
+
+fn clear(path: PathBuf) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+// Never restore a pre-revocation copy after a partial write. The primary file
+// stays authoritative. A missing mirror or receipt is rebuilt on restart.
+fn persist(path: &Path, ids: &BTreeSet<GuildId>) -> io::Result<()> {
+    clear(sent(path))?;
+    clear(mirror(path))?;
+    save(path, ids)?;
+    if save(&mirror(path), ids).is_err() {
+        crate::ops::record("Could not refresh the local whitelist backup.");
+    }
+    Ok(())
+}
+
+fn recover(path: &Path) -> io::Result<Option<BTreeSet<GuildId>>> {
+    let primary = load(path);
+    if let Ok(Some(ids)) = &primary {
+        if load(&mirror(path)).ok().flatten().as_ref() != Some(ids) {
+            save(&mirror(path), ids)?;
+        }
+        return primary;
+    }
+    if let Some(ids) = load(&mirror(path))? {
+        save(path, &ids)?;
+        clear(sent(path))?;
+        eprintln!("Recovered the server whitelist from the disk backup.");
+        return Ok(Some(ids));
+    }
+    primary
+}
+
 async fn private_snapshot(api: &Http) -> Result<BTreeSet<GuildId>, &'static str> {
     let mut ids = BTreeSet::new();
     let mut cursor = None;
@@ -153,7 +201,7 @@ impl Access {
         seed: bool,
         public: bool,
     ) -> Result<Self, &'static str> {
-        let servers = match load(&path).map_err(|_| STORE_ERROR)? {
+        let servers = match recover(&path).map_err(|_| STORE_ERROR)? {
             Some(saved) => saved,
             None => {
                 let initial = if seed {
@@ -169,7 +217,7 @@ impl Access {
                 } else {
                     BTreeSet::new()
                 };
-                save(&path, &initial).map_err(|_| STORE_ERROR)?;
+                persist(&path, &initial).map_err(|_| STORE_ERROR)?;
                 initial
             }
         };
@@ -200,9 +248,18 @@ impl Access {
             return Route::Ignore;
         }
         let (cmd, link) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-        if cmd == "p!whitelist" {
+        let admin = match (cmd, link.trim()) {
+            ("p!whitelist", "list") => Some(Route::Whitelist),
+            ("p!whitelist", arg) => Some(Route::Approve(arg)),
+            ("p!unwhitelist", arg) => Some(Route::Revoke(arg)),
+            ("p!servers", "") => Some(Route::Servers),
+            ("p!status", "") => Some(Route::Status),
+            ("p!diagnostics", "") => Some(Route::Diagnostics),
+            _ => None,
+        };
+        if let Some(action) = admin {
             return if guild.is_none() && author == self.owner {
-                Route::Approve(link.trim())
+                action
             } else {
                 Route::Ignore
             };
@@ -213,21 +270,74 @@ impl Access {
     }
 
     async fn insert(&self, guild: GuildId) -> Result<bool, &'static str> {
+        self.change(guild, true).await
+    }
+
+    pub async fn change(&self, guild: GuildId, enable: bool) -> Result<bool, &'static str> {
         let mut live = self.servers.write().await;
-        if live.contains(&guild) {
+        if live.contains(&guild) == enable {
             return Ok(false);
         }
         let path = self.path.clone();
         let mut next = live.clone();
-        next.insert(guild);
-        *live = tokio::task::spawn_blocking(move || save(&path, &next).map(|()| next))
+        if enable {
+            next.insert(guild);
+        } else {
+            next.remove(&guild);
+        }
+        *live = tokio::task::spawn_blocking(move || persist(&path, &next).map(|()| next))
             .await
             .map_err(|_| STORE_ERROR)?
             .map_err(|_| STORE_ERROR)?;
         Ok(true)
     }
 
-    pub async fn approve(&self, api: &Http, link: &str) -> String {
+    pub async fn snapshot(&self) -> BTreeSet<GuildId> {
+        self.servers.read().await.clone()
+    }
+
+    pub async fn backup(&self, api: &Http) -> Result<(), &'static str> {
+        if sent(&self.path).is_file() {
+            return Ok(());
+        }
+        let ids = self.snapshot().await;
+        let body = serde_json::to_vec(&ids).map_err(|_| STORE_ERROR)?;
+        let message = if ids.is_empty() {
+            "Porygon-Z has no approved servers. If the volume was replaced, use the latest valid backup and DM p!whitelist https://discord.com/channels/SERVER_ID for each approved ID."
+        } else {
+            "Private Porygon-Z approval backup. Keep the latest copy. To restore a server, DM p!whitelist https://discord.com/channels/SERVER_ID using its ID from this file."
+        };
+        let upload = serenity::all::CreateAttachment::bytes(body, "porygon-z-approvals.json");
+        let delivery = async {
+            let channel = self.owner.create_dm_channel(api).await?;
+            channel
+                .id
+                .send_message(
+                    api,
+                    serenity::all::CreateMessage::new()
+                        .content(message)
+                        .add_file(upload),
+                )
+                .await
+        };
+        timeout(Duration::from_secs(20),delivery).await.ok().and_then(Result::ok)
+            .ok_or("Cannot send the private backup. Check that owner DMs and attachments are available.")?;
+        let current = self.servers.read().await;
+        if *current == ids {
+            fs::write(sent(&self.path), b"ok").map_err(|_| STORE_ERROR)?;
+            println!("Private approval backup delivered to the application owner.");
+        }
+        Ok(())
+    }
+
+    pub async fn resolve(api: &Http, link: &str, allow_id: bool) -> Result<GuildId, &'static str> {
+        if allow_id
+            && (15..=20).contains(&link.len())
+            && link.bytes().all(|b| b.is_ascii_digit())
+            && !link.starts_with('0')
+        {
+            return link.parse().map_err(|_| "Invalid server ID.");
+        }
         let guild = match target(link) {
             Some(Target::Server(id)) => id,
             Some(Target::Invite(code)) => {
@@ -240,11 +350,24 @@ impl Access {
                 .and_then(Result::ok)
                 .and_then(|invite| invite.guild);
                 let Some(guild) = found else {
-                    return "I couldn't resolve that invite. Send a valid server invite or channel link.".into();
+                    return Err(
+                        "I couldn't resolve that invite. Send a valid server invite or channel link.",
+                    );
                 };
                 guild.id
             }
-            None => return USAGE.into(),
+            None if allow_id => {
+                return Err("DM p!unwhitelist with a server ID, invite or channel link.");
+            }
+            None => return Err(USAGE),
+        };
+        Ok(guild)
+    }
+
+    pub async fn approve(&self, api: &Http, link: &str) -> String {
+        let guild = match Self::resolve(api, link, false).await {
+            Ok(id) => id,
+            Err(reason) => return reason.into(),
         };
         match self.insert(guild).await {
             Ok(true) => format!(
@@ -399,6 +522,7 @@ mod tests {
             Route::Ignore
         );
         assert_eq!(load(&path).unwrap().unwrap(), BTreeSet::from([FIRST]));
+        clear(mirror(&path)).unwrap();
         fs::remove_file(path).unwrap();
     }
 
@@ -433,7 +557,8 @@ mod tests {
                 FIRST,
                 porygon_z::Command::Image {
                     query: "fox".into(),
-                    index: 0
+                    index: 0,
+                    delete_after: None
                 }
             ))
         );
@@ -449,6 +574,7 @@ mod tests {
         assert!(crate::slash::authorize(&access, &request).await.is_err());
         request.guild_id = None;
         assert!(crate::slash::authorize(&access, &request).await.is_err());
+        clear(mirror(&path)).unwrap();
         fs::remove_file(path).unwrap();
     }
 
@@ -469,6 +595,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fs::read(&path).unwrap(), b"malformed");
+        clear(mirror(&path)).unwrap();
         fs::remove_file(path).unwrap();
     }
 
@@ -492,6 +619,46 @@ mod tests {
             access.route(Some(third), MEMBER, "p!ping").await,
             Route::Ignore
         );
+        clear(mirror(&path)).unwrap();
         fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[tokio::test]
+    async fn revocation_survives_recovery_and_owner_controls_are_private() {
+        let api = Http::new("test");
+        let path = env::temp_dir().join(format!("pz-restore-{}.json", rand::random::<u64>()));
+        let owner = UserId::new(1);
+        let id = GuildId::new(123456789012345678);
+        let access = Access::initialize(&api, path.clone(), owner, false, true)
+            .await
+            .unwrap();
+        access.insert(id).await.unwrap();
+        for cmd in [
+            "p!servers",
+            "p!status",
+            "p!diagnostics",
+            "p!whitelist list",
+            "p!unwhitelist 123456789012345678",
+        ] {
+            assert_ne!(access.route(None, owner, cmd).await, Route::Ignore);
+            assert_eq!(access.route(Some(id), owner, cmd).await, Route::Ignore);
+            assert_eq!(access.route(None, UserId::new(2), cmd).await, Route::Ignore);
+        }
+        assert_eq!(Access::resolve(&api, &id.to_string(), true).await, Ok(id));
+        assert!(Access::resolve(&api, &id.to_string(), false).await.is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(recover(&path).unwrap().unwrap().contains(&id));
+        fs::write(sent(&path), "ok").unwrap();
+        assert!(access.change(id, false).await.unwrap());
+        assert!(!sent(&path).exists());
+        assert!(access.approved_server(Some(id)).await.is_none());
+        fs::remove_file(&path).unwrap();
+        assert!(recover(&path).unwrap().unwrap().is_empty());
+        clear(mirror(&path)).unwrap();
+        clear(path).unwrap();
     }
 }

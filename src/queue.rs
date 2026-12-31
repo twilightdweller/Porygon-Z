@@ -1,4 +1,5 @@
-use crate::{Source, safe_text};
+use crate::{LoopMode, Source, safe_text};
+use rand::seq::SliceRandom;
 use std::collections::VecDeque;
 
 const CAPACITY: usize = 50;
@@ -7,6 +8,7 @@ const CAPACITY: usize = 50;
 pub struct Request {
     pub source: Source,
     pub reply: u64,
+    pub requester: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,6 +29,8 @@ pub struct Queue {
     entries: VecDeque<Request>,
     current_title: Option<String>,
     state: State,
+    previous: Option<Request>,
+    repeat: Option<LoopMode>,
 }
 
 impl Queue {
@@ -49,16 +53,84 @@ impl Queue {
     }
 
     pub fn add(&mut self, voice: u64, request: Request) -> Result<usize, &'static str> {
+        self.enqueue(voice, request, false)
+    }
+
+    pub fn enqueue(
+        &mut self,
+        voice: u64,
+        request: Request,
+        next: bool,
+    ) -> Result<usize, &'static str> {
         self.check(Some(voice))?;
         if self.entries.len() >= CAPACITY {
             return Err("Queue full. The limit is 50 tracks.");
         }
         self.voice = Some(voice);
-        self.entries.push_back(request);
+        let position = if next {
+            self.entries.len().min(1)
+        } else {
+            self.entries.len()
+        };
+        self.entries.insert(position, request);
         if self.entries.len() == 1 {
             self.state = State::Loading;
         }
-        Ok(self.entries.len() - 1)
+        Ok(position)
+    }
+
+    pub fn remove(&mut self, position: usize) -> Result<Request, &'static str> {
+        if position == 0 {
+            return Err("Use /skip to skip the current track.");
+        }
+        self.entries
+            .remove(position)
+            .ok_or("There is no upcoming track at that position.")
+    }
+
+    pub fn shuffle(&mut self) -> Result<(), &'static str> {
+        if self.entries.len() < 3 {
+            return Err("Queue at least two upcoming tracks to shuffle.");
+        }
+        self.entries.make_contiguous()[1..].shuffle(&mut rand::rng());
+        Ok(())
+    }
+
+    pub fn set_loop(&mut self, mode: LoopMode) -> Result<(), &'static str> {
+        if self.entries.is_empty() {
+            return Err("The queue is empty.");
+        }
+        self.repeat = Some(mode);
+        Ok(())
+    }
+
+    pub fn mode(&self) -> LoopMode {
+        self.repeat.unwrap_or(LoopMode::Off)
+    }
+
+    pub fn previous(&mut self) -> Result<(), &'static str> {
+        if self.entries.len() >= CAPACITY {
+            return Err("Queue full. Remove one upcoming track first.");
+        }
+        let item = self
+            .previous
+            .take()
+            .ok_or("There is no previous track in this session.")?;
+        self.entries.push_front(item);
+        self.current_title = None;
+        self.state = State::Loading;
+        Ok(())
+    }
+
+    // Replay the resolved video, even if a search later returns a different first hit.
+    pub fn resolved_video(&mut self, url: String) {
+        if let Some(Request {
+            source: Source::Youtube { target, .. },
+            ..
+        }) = self.entries.front_mut()
+        {
+            *target = url;
+        }
     }
 
     pub fn playing(&mut self, title: String) {
@@ -89,7 +161,26 @@ impl Queue {
     }
 
     pub fn advance(&mut self) {
-        self.entries.pop_front();
+        self.finish(false);
+    }
+
+    // Only a clean end can repeat. Skips and failures must escape either loop mode.
+    pub fn finish(&mut self, completed: bool) {
+        if let Some(item) = self.entries.pop_front()
+            && self.current_title.is_some()
+        {
+            self.previous = Some(item.clone());
+            if completed {
+                match self.mode() {
+                    LoopMode::Track => self.entries.push_front(item),
+                    LoopMode::Queue => self.entries.push_back(item),
+                    LoopMode::Off => (),
+                }
+            }
+        }
+        if self.entries.is_empty() {
+            self.repeat = None;
+        }
         self.current_title = None;
         self.state = if self.entries.is_empty() {
             State::Idle

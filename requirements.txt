@@ -1,0 +1,2 @@
+# Shared by the Linux media tests and the bot image. Update together with playback checks.
+yt-dlp[default]==2026.12.12

@@ -1,6 +1,7 @@
 **
 !Cargo.toml
 !Cargo.lock
+!requirements.txt
 !src/
 !src/**/*.rs
 !src/*.rs

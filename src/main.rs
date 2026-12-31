@@ -1,6 +1,8 @@
 mod audio;
 mod discord;
 mod images;
+mod ops;
+mod panel;
 mod player;
 mod slash;
 mod whitelist;
@@ -12,25 +14,43 @@ use player::{Action, Player};
 use porygon_z::{Command, HELP, catalog, parse};
 use serenity::{
     all::{
-        ChannelId, Client, CommandInteraction, CommandType, Context, CreateAllowedMentions,
-        CreateEmbed, CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage,
-        EditInteractionResponse, EventHandler, GatewayIntents, GuildId, Http, Interaction,
-        InteractionContext, Message, Ready, UserId,
+        ChannelId, Client, CommandInteraction, CommandType, ComponentInteraction, Context,
+        CreateAllowedMentions, CreateInteractionResponse, CreateInteractionResponseMessage,
+        CreateMessage, EditInteractionResponse, EventHandler, GatewayIntents, GuildId, Http,
+        Interaction, InteractionContext, Message, Ready, UserId,
     },
     async_trait,
 };
 use songbird::{SerenityInit, Songbird};
 use std::{
-    collections::HashMap, env, fs, path::Path, process::ExitCode, sync::Arc, time::Duration,
+    collections::HashMap,
+    env, fs,
+    path::Path,
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
 };
 use tokio::sync::{Mutex, OnceCell, mpsc, oneshot};
 use whitelist::{Access, Route};
+
+struct Slot {
+    tx: mpsc::Sender<Action>,
+    revoke: oneshot::Sender<()>,
+    active: Arc<AtomicBool>,
+}
+type Players = Arc<Mutex<HashMap<GuildId, Slot>>>;
 
 struct Bot {
     access: Access,
     registered: OnceCell<()>,
     manager: Arc<Songbird>,
-    players: Mutex<HashMap<GuildId, mpsc::Sender<Action>>>,
+    players: Players,
+    limits: Mutex<ops::Limits>,
+    health: Arc<ops::Health>,
+    admin: Mutex<()>,
     audio: Audio,
     images: Images,
     client: reqwest::Client,
@@ -39,6 +59,7 @@ struct Bot {
 async fn send(http: &Http, channel: ChannelId, message: CreateMessage) {
     let msg = message.allowed_mentions(CreateAllowedMentions::new());
     if channel.send_message(http, msg).await.is_err() {
+        ops::record("Cannot send a Discord message.");
         eprintln!("Cannot send to channel {channel}. Check Send Messages and Embed Links.");
     }
 }
@@ -67,7 +88,7 @@ fn list_files() -> String {
 
 enum Output {
     Text(String),
-    Image(Box<CreateEmbed>),
+    Image(Box<images::Page>, Option<u64>),
     Loading,
 }
 
@@ -79,38 +100,64 @@ impl Bot {
         author: UserId,
         reply: ChannelId,
         command: Command,
+        panel: Option<u64>,
     ) -> Output {
+        if !self.limits.lock().await.allow(guild, author, &command) {
+            return Output::Text(
+                "Please wait a few seconds before sending another request.".into(),
+            );
+        }
         let text = match command {
             Command::Help => HELP.to_owned(),
             Command::Ping => "Pong.".to_owned(),
             Command::List => list_files(),
-            Command::Image { query, index } => {
-                return Output::Image(Box::new(
-                    self.images.search(&self.client, &query, index).await,
-                ));
+            Command::Image {
+                query,
+                index,
+                delete_after,
+            } => {
+                let page = self
+                    .images
+                    .search(&self.client, &query, index, author)
+                    .await;
+                if self.access.approved_server(Some(guild)).await.is_none() {
+                    return Output::Text("Access revoked.".into());
+                }
+                return Output::Image(Box::new(page), delete_after);
             }
             command => {
                 let (response, result) = oneshot::channel();
                 {
                     let mut players = self.players.lock().await;
-                    players.retain(|_, tx| !tx.is_closed());
-                    let tx = players.entry(guild).or_insert_with(|| {
+                    if self.access.approved_server(Some(guild)).await.is_none() {
+                        return Output::Text("Access revoked.".into());
+                    }
+                    players.retain(|_, slot| !slot.tx.is_closed());
+                    if panel.is_some() && !players.contains_key(&guild) {
+                        return Output::Text("Those controls are no longer active.".into());
+                    }
+                    let slot = players.entry(guild).or_insert_with(|| {
                         let (tx, rx) = mpsc::channel(32);
+                        let (revoke, signal) = oneshot::channel();
+                        let active = Arc::new(AtomicBool::new(false));
                         let player = Player::new(
                             ctx.clone(),
                             guild,
                             self.manager.clone(),
                             self.audio.clone(),
+                            active.clone(),
                         );
-                        tokio::spawn(player.run(rx));
-                        tx
+                        tokio::spawn(player.run(rx, signal, self.players.clone()));
+                        Slot { tx, revoke, active }
                     });
-                    if tx
+                    if slot
+                        .tx
                         .try_send(Action {
                             command,
                             author,
                             reply,
                             response,
+                            panel,
                         })
                         .is_err()
                     {
@@ -132,6 +179,165 @@ impl Bot {
             }
         };
         Output::Text(text)
+    }
+}
+
+impl Bot {
+    async fn deliver_backup(&self, http: &Http) {
+        let _guard = self.admin.lock().await;
+        if let Err(reason) = self.access.backup(http).await {
+            ops::record(reason);
+            eprintln!("{reason}");
+        }
+    }
+
+    async fn admin_command(&self, ctx: &Context, reply: ChannelId, action: Route<'_>) {
+        let _guard = self.admin.lock().await;
+        let update = matches!(action, Route::Approve(_) | Route::Revoke(_));
+        let mut response = match action {
+            Route::Approve(link) => self.access.approve(&ctx.http, link).await,
+            Route::Revoke(link) => match Access::resolve(&ctx.http, link, true).await {
+                Err(reason) => reason.into(),
+                Ok(guild) => match self.access.change(guild, false).await {
+                    Err(reason) => reason.into(),
+                    Ok(false) => format!("Server {guild} was not approved."),
+                    Ok(true) => {
+                        let slot = self.players.lock().await.remove(&guild);
+                        if let Some(slot) = slot {
+                            let _ = slot.revoke.send(());
+                            let _ = tokio::time::timeout(Duration::from_secs(10), slot.tx.closed())
+                                .await;
+                        }
+                        format!("Revoked access for server {guild}.")
+                    }
+                },
+            },
+            Route::Whitelist | Route::Servers => {
+                let approved = self.access.snapshot().await;
+                let all = matches!(action, Route::Servers);
+                let mut ids = if all {
+                    ctx.cache.guilds()
+                } else {
+                    approved.iter().copied().collect()
+                };
+                ids.sort_unstable();
+                let heading = if all {
+                    "Installed servers"
+                } else {
+                    "Approved servers"
+                };
+                let mut chunk = format!("{heading} ({})", ids.len());
+                for id in ids {
+                    let name = ctx
+                        .cache
+                        .guild(id)
+                        .map(|g| porygon_z::safe_text(&g.name))
+                        .unwrap_or_else(|| "Not in cache".into());
+                    let flag = if approved.contains(&id) {
+                        "approved"
+                    } else {
+                        "not approved"
+                    };
+                    if chunk.encode_utf16().count() > 1700 {
+                        send_text(&ctx.http, reply, chunk).await;
+                        chunk = String::new();
+                    }
+                    chunk.push_str(&format!("\n{name}  {id}  ({flag})"));
+                }
+                chunk
+            }
+            Route::Status => {
+                let active = self
+                    .players
+                    .lock()
+                    .await
+                    .values()
+                    .filter(|p| p.active.load(Relaxed))
+                    .count();
+                self.health.status(active)
+            }
+            Route::Diagnostics => {
+                let tools = if youtube::check_tools().await.is_ok() {
+                    "available"
+                } else {
+                    "unavailable"
+                };
+                let audio = self.audio.cooldown_seconds().await;
+                let images = self.images.diagnostics().await;
+                format!(
+                    "YouTube tools {tools}\nProvider cooldowns in seconds\nYouTube {audio}  ·  {images}\n{}",
+                    ops::recent()
+                )
+            }
+            _ => return,
+        };
+        if update && let Err(reason) = self.access.backup(&ctx.http).await {
+            ops::record(reason);
+            response.push_str(&format!("\n{reason}"));
+        }
+        send_text(&ctx.http, reply, response).await;
+    }
+
+    async fn click(&self, ctx: &Context, button: ComponentInteraction) {
+        if button.user.bot || button.message.author.id != ctx.cache.current_user().id {
+            return;
+        }
+        let user = button.user.id;
+        let key = button.data.custom_id.as_str();
+        let private = |text: &str| {
+            CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .content(text)
+                    .ephemeral(true)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+        };
+        let Some(guild) = self.access.approved_server(button.guild_id).await else {
+            let _ = button
+                .create_response(&ctx.http, private("This server is not approved."))
+                .await;
+            return;
+        };
+        let response = if key.starts_with("image:") {
+            if !self.limits.lock().await.allow(guild, user, &Command::Ping) {
+                private("Please wait a few seconds before browsing again.")
+            } else {
+                match self.images.navigate(key, user).await {
+                    Ok(page) => CreateInteractionResponse::UpdateMessage(
+                        CreateInteractionResponseMessage::new()
+                            .embed(page.embed)
+                            .components(page.buttons)
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    ),
+                    Err(reason) => private(reason),
+                }
+            }
+        } else if let Some((id, command)) = panel::parse(key) {
+            if button.defer_ephemeral(&ctx.http).await.is_err() {
+                return;
+            }
+            let result = self
+                .dispatch(ctx, guild, user, button.channel_id, command, Some(id))
+                .await;
+            let text = match result {
+                Output::Text(text) => text,
+                _ => "Starting playback.".to_owned(),
+            };
+            let _ = button
+                .edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new()
+                        .content(text)
+                        .allowed_mentions(CreateAllowedMentions::new()),
+                )
+                .await;
+            return;
+        } else {
+            private("These controls have expired.")
+        };
+        if button.create_response(&ctx.http, response).await.is_err() {
+            ops::record("Could not respond to a button.");
+        }
     }
 }
 
@@ -160,6 +366,8 @@ impl EventHandler for Bot {
         if ready.guilds.is_empty() {
             println!("Install the bot in your server from the application's Installation page.");
         }
+        self.health.ready.store(true, Relaxed);
+        self.deliver_backup(&ctx.http).await;
         let _ = self
             .registered
             .get_or_try_init(|| slash::register(&ctx.http))
@@ -167,8 +375,10 @@ impl EventHandler for Bot {
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-        let Interaction::Command(request) = interaction else {
-            return;
+        let request = match interaction {
+            Interaction::Command(request) => request,
+            Interaction::Component(button) => return self.click(&ctx, button).await,
+            _ => return,
         };
         if request.user.bot
             || request.guild_id.is_none()
@@ -185,7 +395,14 @@ impl EventHandler for Bot {
         };
         // Acknowledge before doing work, including queued voice actions. Only the
         // channel ID goes to the player. Interaction tokens never enter its queue.
-        let ack = if matches!(command, Command::Add(_) | Command::Help | Command::Resume) {
+        let ack = if matches!(
+            command,
+            Command::Add(_)
+                | Command::PlayNext(_)
+                | Command::Previous
+                | Command::Help
+                | Command::Resume
+        ) {
             request.defer_ephemeral(&ctx.http).await
         } else {
             request.defer(&ctx.http).await
@@ -195,17 +412,35 @@ impl EventHandler for Bot {
             return;
         }
         let out = self
-            .dispatch(&ctx, guild, request.user.id, request.channel_id, command)
+            .dispatch(
+                &ctx,
+                guild,
+                request.user.id,
+                request.channel_id,
+                command,
+                None,
+            )
             .await;
         let response =
             EditInteractionResponse::new().allowed_mentions(CreateAllowedMentions::new());
+        let mut expiry = None;
         let response = match out {
             Output::Text(text) => response.content(text),
-            Output::Image(image) => response.embed(*image),
+            Output::Image(page, delete_after) => {
+                expiry = delete_after;
+                response.embed(page.embed).components(page.buttons)
+            }
             Output::Loading => response.content("Starting playback in your voice channel."),
         };
         if request.edit_response(&ctx.http, response).await.is_err() {
-            eprintln!("Could not deliver the slash command result.");
+            ops::record("Could not deliver the slash command result.");
+        } else if let Some(seconds) = expiry {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                if request.delete_response(&ctx.http).await.is_err() {
+                    ops::record("Could not delete a timed image reply.");
+                }
+            });
         }
     }
 
@@ -221,25 +456,37 @@ impl EventHandler for Bot {
             .await
         {
             Route::Ignore => return,
-            Route::Approve(link) => {
-                let response = self.access.approve(&ctx.http, link).await;
-                send_text(&ctx.http, reply, response).await;
-                return;
-            }
             Route::Server(id) => id,
+            admin => return self.admin_command(&ctx, reply, admin).await,
         };
         let out = match parse(&msg.content) {
             Ok(None) => return,
             Err(error) => Output::Text(error.to_owned()),
             Ok(Some(command)) => {
-                self.dispatch(&ctx, guild, msg.author.id, reply, command)
+                self.dispatch(&ctx, guild, msg.author.id, reply, command, None)
                     .await
             }
         };
         match out {
             Output::Text(text) => send_text(&ctx.http, reply, text).await,
-            Output::Image(image) => {
-                send(&ctx.http, reply, CreateMessage::new().embed(*image)).await
+            Output::Image(page, delete_after) => {
+                let request = CreateMessage::new()
+                    .embed(page.embed)
+                    .components(page.buttons)
+                    .allowed_mentions(CreateAllowedMentions::new());
+                match reply.send_message(&ctx.http, request).await {
+                    Ok(sent) => {
+                        if let Some(seconds) = delete_after {
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                                if sent.delete(&ctx.http).await.is_err() {
+                                    ops::record("Could not delete a timed image reply.");
+                                }
+                            });
+                        }
+                    }
+                    Err(_) => ops::record("Could not post image preview."),
+                }
             }
             Output::Loading => (),
         }
@@ -311,11 +558,15 @@ async fn run() -> Result<(), &'static str> {
         eprintln!("{reason} Local and image commands are still available.");
     }
     let manager = Songbird::serenity();
+    let health = Arc::new(ops::Health::new());
     let handler = Bot {
         access,
         registered: OnceCell::new(),
         manager: manager.clone(),
-        players: Mutex::default(),
+        players: Arc::default(),
+        health: health.clone(),
+        admin: Mutex::new(()),
+        limits: Mutex::default(),
         audio,
         images: Images::default(),
         client: http,
@@ -326,12 +577,24 @@ async fn run() -> Result<(), &'static str> {
         .await
         .map_err(discord::reason)?;
     let shards = client.shard_manager.clone();
+    health.run(shards.clone()).await?;
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
+        if shutdown().await.is_ok() {
             shards.shutdown_all().await;
         }
     });
     client.start().await.map_err(discord::reason)
+}
+
+async fn shutdown() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {res=tokio::signal::ctrl_c()=>res,_=term.recv()=>Ok(())}
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 #[tokio::main]

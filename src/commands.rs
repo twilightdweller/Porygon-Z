@@ -1,17 +1,36 @@
 use crate::Source;
 
 pub const HELP: &str = "Join voice, then use **/play** with a YouTube link or search.\n\
-**/queue** lists tracks. **/now** shows the current track.\n\
+**/queue** lists tracks. **/now** shows playback progress. **/playnext** puts a request first in line.\n\
+**/remove** takes a queue number. **/shuffle** mixes upcoming tracks. **/previous** replays the last track.\n\
+**/loop** accepts off, track or queue. **/volume** sets 0 to 100 percent.\n\
 Control playback with **/pause**, **/resume** and **/skip**. **/stop** clears the queue and leaves voice.\n\
 **/local** lists shared files. Supply a filename to play one. **/test** plays a short tone.\n\
-**/image** searches for a preview. Choose a result from 1 to 10. **/ping** checks the bot.\n\
+**/image** searches for a preview. Browse results 1 to 10. Set delete_after to 10-600 seconds for automatic deletion. **/ping** checks the bot.\n\
 You can also use **p!** commands, like **p!play** or **p!image #2 red panda**.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopMode {
+    Off,
+    Track,
+    Queue,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Help,
     Ping,
-    Image { query: String, index: usize },
+    Image {
+        query: String,
+        index: usize,
+        delete_after: Option<u64>,
+    },
+    PlayNext(Source),
+    Previous,
+    Shuffle,
+    Remove(usize),
+    Volume(u8),
+    Loop(LoopMode),
     List,
     Add(Source),
     Queue,
@@ -43,6 +62,27 @@ pub fn parse_command(name: &str, rest: &str) -> Result<Option<Command>, &'static
         "help" | "" => Command::Help,
         "ping" => Command::Ping,
         "play" | "p" => Command::Add(Source::youtube(rest)?),
+        "playnext" => Command::PlayNext(Source::youtube(rest)?),
+        "previous" => Command::Previous,
+        "shuffle" => Command::Shuffle,
+        "remove" => Command::Remove(
+            rest.parse()
+                .ok()
+                .filter(|n| (1..=49).contains(n))
+                .ok_or("Choose an upcoming queue position from 1 to 49.")?,
+        ),
+        "volume" => Command::Volume(
+            rest.parse()
+                .ok()
+                .filter(|n| *n <= 100)
+                .ok_or("Choose a volume from 0 to 100.")?,
+        ),
+        "loop" => Command::Loop(match rest.to_ascii_lowercase().as_str() {
+            "off" => LoopMode::Off,
+            "track" => LoopMode::Track,
+            "queue" => LoopMode::Queue,
+            _ => return Err("Choose a loop mode of off, track or queue."),
+        }),
         "local" if rest.is_empty() => Command::List,
         "local" => Command::Add(Source::Local(rest.to_owned())),
         "test" => Command::Add(Source::Tone),
@@ -53,6 +93,20 @@ pub fn parse_command(name: &str, rest: &str) -> Result<Option<Command>, &'static
         "skip" | "s" => Command::Skip,
         "stop" | "leave" | "disconnect" => Command::Stop,
         "image" | "img" | "i" => {
+            let (delete_after, rest) = match rest.strip_prefix("--delete ") {
+                Some(args) => {
+                    let (secs, query) = args
+                        .split_once(' ')
+                        .ok_or("Use p!image --delete 60 cats.")?;
+                    let secs = secs
+                        .parse()
+                        .ok()
+                        .filter(|n| (10..=600).contains(n))
+                        .ok_or("Choose an expiry between 10 and 600 seconds.")?;
+                    (Some(secs), query.trim())
+                }
+                None => (None, rest),
+            };
             let (index, query) = match rest.split_once(' ') {
                 Some((n, q)) if n.starts_with('#') => {
                     let n = n[1..]
@@ -70,6 +124,7 @@ pub fn parse_command(name: &str, rest: &str) -> Result<Option<Command>, &'static
             Command::Image {
                 query: query.to_owned(),
                 index,
+                delete_after,
             }
         }
         _ => return Ok(None),

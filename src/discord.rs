@@ -23,11 +23,21 @@ pub fn reason(error: Error) -> &'static str {
     }
 }
 
-fn validate(name: &str) -> Result<(), &'static str> {
-    if !name.trim().eq_ignore_ascii_case("Porygon-Z") {
+const HOSTED_APP: u64 = 1168239152068837466;
+
+fn validate(id: u64, expected: u64) -> Result<(), &'static str> {
+    if id != expected {
         return Err(WRONG_APP);
     }
     Ok(())
+}
+
+fn expected_app() -> Result<u64, &'static str> {
+    match std::env::var("DISCORD_APPLICATION_ID") {
+        Ok(v) => v.parse().map_err(|_| "Invalid Discord application ID."),
+        Err(std::env::VarError::NotPresent) => Ok(HOSTED_APP),
+        Err(_) => Err("Invalid Discord application ID."),
+    }
 }
 
 pub fn intents(flags: Option<ApplicationFlags>) -> GatewayIntents {
@@ -50,7 +60,7 @@ pub async fn application(api: &Http) -> Result<CurrentApplicationInfo, &'static 
         .await
         .map_err(|_| CONNECTION)?
         .map_err(reason)?;
-    validate(&app.name)?;
+    validate(app.id.get(), expected_app()?)?;
     Ok(app)
 }
 
@@ -69,8 +79,8 @@ mod tests {
 
     #[test]
     fn checks_application_before_accepting_a_credential() {
-        assert_eq!(validate("other"), Err(WRONG_APP));
-        assert!(validate("porygon-z").is_ok());
+        assert_eq!(validate(1, HOSTED_APP), Err(WRONG_APP));
+        assert!(validate(HOSTED_APP, HOSTED_APP).is_ok());
     }
 
     #[test]

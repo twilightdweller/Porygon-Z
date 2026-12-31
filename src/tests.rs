@@ -5,6 +5,7 @@ fn request(name: &str) -> Request {
     Request {
         source: Source::Local(name.into()),
         reply: 1,
+        requester: 5,
     }
 }
 
@@ -51,14 +52,16 @@ fn accepts_image_number_and_non_ascii_queries() {
         parse("p!img #2   red panda"),
         Ok(Some(Command::Image {
             query: "red panda".into(),
-            index: 1
+            index: 1,
+            delete_after: None
         }))
     );
     assert_eq!(
         parse("p!i café"),
         Ok(Some(Command::Image {
             query: "café".into(),
-            index: 0
+            index: 0,
+            delete_after: None
         }))
     );
     for s in ["p!image", "p!image #11 red", "p!i #0 dog", "p!img #x bird"] {
@@ -271,4 +274,103 @@ fn diagnostic_audio_is_half_a_second_and_quiet() {
     assert!(frames.iter().any(|x| x.abs() > 2700));
     assert!(frames.iter().all(|x| x.abs() <= 2800));
     assert_eq!((frames[0], frames[23999]), (0, 0));
+}
+
+#[test]
+fn queue_edits_do_not_interrupt_playback_or_cross_voice_channels() {
+    let mut q = Queue::default();
+    assert_eq!(q.enqueue(7, request("one"), true), Ok(0));
+    q.playing("one".into());
+    q.add(7, request("three")).unwrap();
+    assert_eq!(q.enqueue(7, request("two"), true), Ok(1));
+    assert!(q.enqueue(8, request("no"), true).is_err());
+    assert!(q.remove(0).is_err());
+    assert!(q.remove(3).is_err());
+    assert_eq!(q.remove(1).unwrap().source.label(), "two");
+    assert!(q.shuffle().is_err());
+    q.add(7, request("two")).unwrap();
+    q.shuffle().unwrap();
+    assert_eq!(q.current().unwrap().source.label(), "one");
+    assert_eq!(q.state(), State::Playing);
+    let mut names: Vec<_> = (1..3)
+        .map(|_| q.remove(1).unwrap().source.label().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["three", "two"]);
+}
+
+#[test]
+fn loops_repeat_clean_ends_but_never_failed_tracks_or_skips() {
+    let mut q = Queue::default();
+    assert!(q.previous().is_err());
+    assert!(q.set_loop(LoopMode::Queue).is_err());
+    q.add(5, request("first")).unwrap();
+    q.add(5, request("second")).unwrap();
+    q.playing("first".into());
+    q.set_loop(LoopMode::Track).unwrap();
+    q.finish(true);
+    assert_eq!(q.current().unwrap().source.label(), "first");
+    q.playing("first".into());
+    q.set_loop(LoopMode::Queue).unwrap();
+    q.finish(true);
+    assert_eq!(q.current().unwrap().source.label(), "second");
+    q.advance();
+    assert_eq!(q.current().unwrap().source.label(), "first");
+    q.playing("first".into());
+    q.finish(false);
+    assert_eq!(q.state(), State::Idle);
+    assert_eq!(q.mode(), LoopMode::Off);
+    q.previous().unwrap();
+    assert_eq!(q.current().unwrap().source.label(), "first");
+    assert!(q.previous().is_err());
+}
+
+#[test]
+fn previous_replays_the_resolved_video_and_preserves_the_interrupted_track() {
+    let mut q = Queue::default();
+    let url = "https://www.youtube.com/watch?v=Abc123_-456";
+    q.add(
+        9,
+        Request {
+            source: Source::youtube("first").unwrap(),
+            requester: 99,
+            reply: 3,
+        },
+    )
+    .unwrap();
+    q.resolved_video(url.to_string());
+    q.playing("resolved".into());
+    q.add(9, request("second")).unwrap();
+    q.advance();
+    q.playing("second".into());
+    q.previous().unwrap();
+    let replay = q.current().unwrap();
+    assert_eq!(replay.requester, 99);
+    assert!(matches!(&replay.source,Source::Youtube{target,..} if target==url));
+    q.advance();
+    assert_eq!(q.current().unwrap().source.label(), "second");
+}
+
+#[test]
+fn new_options_are_validated() {
+    for cmd in [
+        "volume -1",
+        "volume 101",
+        "remove 0",
+        "remove 50",
+        "loop invalid",
+        "playnext",
+        "image --delete 601 dog",
+        "image --delete 9 dog",
+    ] {
+        assert!(parse(&format!("p!{cmd}")).is_err(), "{cmd}");
+    }
+    assert_eq!(
+        parse("p!image --delete 60 #3 red fox"),
+        Ok(Some(Command::Image {
+            query: "red fox".into(),
+            index: 2,
+            delete_after: Some(60)
+        }))
+    );
 }

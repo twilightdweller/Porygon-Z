@@ -1,9 +1,16 @@
 use porygon_z::safe_text;
 use reqwest::{Client, RequestBuilder, StatusCode, Url, header::RETRY_AFTER};
 use serde::Deserialize;
-use serenity::all::CreateEmbed;
-use std::{collections::VecDeque, time::Duration};
-use tokio::{sync::Mutex, time::Instant};
+use serenity::all::{CreateActionRow, CreateButton, CreateEmbed, UserId};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::{Mutex, OnceCell, Semaphore},
+    time::Instant,
+};
 
 fn google_link(query: &str) -> String {
     Url::parse_with_params(
@@ -19,6 +26,7 @@ struct Preview {
     page: String,
     thumbnail: String,
     credit: String,
+    original: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -31,6 +39,7 @@ struct Image {
     id: String,
     title: Option<String>,
     creator: Option<String>,
+    url: Option<String>,
     license: Option<String>,
     license_version: Option<String>,
     mature: Option<bool>,
@@ -56,6 +65,7 @@ impl Image {
         let version = self.license_version.as_deref().unwrap_or("");
         Some(Preview {
             title: self.title.unwrap_or_default(),
+            original: self.url.as_deref().and_then(web_url).map(Into::into),
             page: format!("https://openverse.org/image/{}", self.id),
             thumbnail: format!("https://api.openverse.org/v1/images/{}/thumb/", self.id),
             credit: format!(
@@ -74,6 +84,7 @@ impl Image {
 struct BingCard {
     purl: String,
     turl: String,
+    murl: Option<String>,
     t: Option<String>,
     title: Option<String>,
 }
@@ -138,6 +149,7 @@ fn bing_card(tag: &str, query: &str) -> Option<Preview> {
     Some(Preview {
         title,
         page: page.into(),
+        original: card.murl.as_deref().and_then(web_url).map(Into::into),
         thumbnail: thumb.into(),
         credit,
     })
@@ -158,6 +170,24 @@ fn bing_previews(body: &str, query: &str) -> Vec<Preview> {
 enum Provider {
     Bing,
     Openverse,
+}
+
+#[derive(Default)]
+struct Cooldown(Mutex<Option<Instant>>);
+
+impl Cooldown {
+    async fn active(&self) -> bool {
+        self.0
+            .lock()
+            .await
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    async fn extend(&self, until: Instant) {
+        let mut deadline = self.0.lock().await;
+        // Concurrent replies can arrive in any order. Never shorten Retry-After.
+        *deadline = (*deadline).max(Some(until));
+    }
 }
 
 impl Provider {
@@ -199,9 +229,9 @@ impl Provider {
         self,
         client: &Client,
         query: &str,
-        cooldown: &mut Option<Instant>,
+        cooldown: &Cooldown,
     ) -> Option<Vec<Preview>> {
-        if cooldown.is_some_and(|until| until > Instant::now()) {
+        if cooldown.active().await {
             return None;
         }
         let mut response = self
@@ -225,8 +255,14 @@ impl Provider {
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(60)
                     .max(1);
-                *cooldown = Some(Instant::now() + Duration::from_secs(seconds.into()));
+                cooldown
+                    .extend(Instant::now() + Duration::from_secs(seconds.into()))
+                    .await;
             }
+            crate::ops::record(match self {
+                Self::Bing => "Bing Images returned an error.",
+                Self::Openverse => "Openverse returned an error.",
+            });
             eprintln!("{self:?} image search returned HTTP {}.", status.as_u16());
             return None;
         }
@@ -241,60 +277,198 @@ impl Provider {
     }
 }
 
+pub struct Page {
+    pub embed: CreateEmbed,
+    pub buttons: Vec<CreateActionRow>,
+}
+
 struct Hit {
+    id: u64,
     query: String,
     expires: Instant,
-    images: Vec<Preview>,
+    images: Arc<[Preview]>,
 }
+
+type Lookup = Arc<OnceCell<Arc<[Preview]>>>;
+const MAX_PARALLEL_LOOKUPS: usize = 4;
 
 #[derive(Default)]
 struct Cache {
     recent: VecDeque<Hit>,
-    bing_until: Option<Instant>,
-    openverse_until: Option<Instant>,
+    pending: HashMap<String, Lookup>,
 }
 
-#[derive(Default)]
-pub struct Images(Mutex<Cache>);
+pub struct Images {
+    cache: Mutex<Cache>,
+    bing: Cooldown,
+    openverse: Cooldown,
+    requests: Semaphore,
+}
+
+impl Default for Images {
+    fn default() -> Self {
+        Self {
+            cache: Mutex::default(),
+            bing: Cooldown::default(),
+            openverse: Cooldown::default(),
+            requests: Semaphore::new(MAX_PARALLEL_LOOKUPS),
+        }
+    }
+}
 
 impl Images {
-    pub async fn search(&self, client: &Client, query: &str, index: usize) -> CreateEmbed {
+    pub async fn diagnostics(&self) -> String {
+        async fn remaining(cd: &Cooldown) -> u64 {
+            cd.0.lock().await.map_or(0, |until| {
+                until.saturating_duration_since(Instant::now()).as_secs()
+            })
+        }
+        format!(
+            "Bing {}  ·  Openverse {}",
+            remaining(&self.bing).await,
+            remaining(&self.openverse).await
+        )
+    }
+
+    pub async fn search(&self, client: &Client, query: &str, index: usize, user: UserId) -> Page {
+        let images = self
+            .lookup(query, async {
+                let images = Provider::Bing
+                    .fetch(client, query, &self.bing)
+                    .await
+                    .unwrap_or_default();
+                if images.is_empty() {
+                    Provider::Openverse
+                        .fetch(client, query, &self.openverse)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    images
+                }
+            })
+            .await;
+        let id = self
+            .cache
+            .lock()
+            .await
+            .recent
+            .iter()
+            .find(|h| Arc::ptr_eq(&h.images, &images))
+            .map(|h| h.id);
+        page(&images, index, query, user, id)
+    }
+
+    pub async fn navigate(&self, key: &str, user: UserId) -> Result<Page, &'static str> {
+        let expired = "That image search has expired. Run /image again.";
+        let mut parts = key.split(':');
+        let Some("image") = parts.next() else {
+            return Err(expired);
+        };
+        let id: u64 = parts.next().and_then(|v| v.parse().ok()).ok_or(expired)?;
+        if parts.next().and_then(|v| v.parse::<u64>().ok()) != Some(user.get()) {
+            return Err("Only the person who searched can page through these results.");
+        }
+        let index: usize = parts.next().and_then(|v| v.parse().ok()).ok_or(expired)?;
+        let cache = self.cache.lock().await;
+        let hit = cache
+            .recent
+            .iter()
+            .find(|hit| hit.id == id && hit.expires > Instant::now())
+            .ok_or(expired)?;
+        if index >= hit.images.len() || parts.next().is_some() {
+            return Err(expired);
+        }
+        Ok(page(&hit.images, index, &hit.query, user, Some(id)))
+    }
+
+    async fn lookup(
+        &self,
+        query: &str,
+        fetch: impl Future<Output = Vec<Preview>>,
+    ) -> Arc<[Preview]> {
         let key = query
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
-        // Serialize only image lookups. A numbered request can reuse the same
-        // ordering, even when the provider has gone into cooldown.
-        let mut cache = self.0.lock().await;
-        let now = Instant::now();
-        cache.recent.retain(|h| h.expires > now);
-        if let Some(hit) = cache.recent.iter().find(|h| h.query == key) {
-            return pick(&hit.images, index, query);
-        }
-        let mut images = Provider::Bing
-            .fetch(client, query, &mut cache.bing_until)
-            .await
-            .unwrap_or_default();
-        if images.is_empty() {
-            images = Provider::Openverse
-                .fetch(client, query, &mut cache.openverse_until)
-                .await
-                .unwrap_or_default();
-        }
-        let result = pick(&images, index, query);
-        if !images.is_empty() {
-            if cache.recent.len() >= 64 {
-                cache.recent.pop_front();
+        let lookup = {
+            let mut cache = self.cache.lock().await;
+            let now = Instant::now();
+            cache.recent.retain(|h| h.expires > now);
+            if let Some(hit) = cache.recent.iter().find(|h| h.query == key) {
+                return Arc::clone(&hit.images);
             }
-            cache.recent.push_back(Hit {
-                query: key,
-                expires: Instant::now() + Duration::from_secs(600),
-                images,
-            });
-        }
-        result
+            // A lookup with no remaining callers was cancelled before it finished.
+            cache.pending.retain(|_, job| Arc::strong_count(job) > 1);
+            if cache.pending.len() >= 16 && !cache.pending.contains_key(&key) {
+                return Arc::from([]);
+            }
+            cache.pending.entry(key.clone()).or_default().clone()
+        };
+        // Only callers with the same normalized query wait for this result.
+        // Cache hits bypass both the network and the limit on simultaneous requests.
+        lookup
+            .get_or_init(|| async {
+                let _permit = self
+                    .requests
+                    .acquire()
+                    .await
+                    .expect("image semaphore stays open");
+                let images: Arc<[Preview]> = fetch.await.into();
+                let mut cache = self.cache.lock().await;
+                cache.pending.remove(&key);
+                if !images.is_empty() {
+                    if cache.recent.len() >= 64 {
+                        cache.recent.pop_front();
+                    }
+                    cache.recent.push_back(Hit {
+                        id: rand::random(),
+                        query: key,
+                        expires: Instant::now() + Duration::from_secs(600),
+                        images: Arc::clone(&images),
+                    });
+                }
+                images
+            })
+            .await
+            .clone()
     }
+}
+
+fn page(images: &[Preview], index: usize, query: &str, user: UserId, id: Option<u64>) -> Page {
+    let embed = pick(images, index, query);
+    let mut row = Vec::new();
+    if let Some(image) = images.get(index) {
+        if let Some(id) = id
+            && images.len() > 1
+        {
+            let key = |position: usize| format!("image:{id}:{user}:{position}");
+            row.push(
+                CreateButton::new(key(index.saturating_sub(1)))
+                    .label("Previous")
+                    .disabled(index == 0),
+            );
+            row.push(
+                CreateButton::new(key(index + 1))
+                    .label("Next")
+                    .disabled(index + 1 >= images.len()),
+            );
+        }
+        // A link opens in the user's client. The bot never fetches arbitrary image hosts.
+        if let Some(url) = &image.original
+            && url.len() <= 512
+        {
+            row.push(CreateButton::new_link(url).label("Open original"));
+        } else if image.page.len() <= 512 {
+            row.push(CreateButton::new_link(&image.page).label("View source"));
+        }
+    }
+    let buttons = if row.is_empty() {
+        vec![]
+    } else {
+        vec![CreateActionRow::Buttons(row)]
+    };
+    Page { embed, buttons }
 }
 
 fn pick(images: &[Preview], index: usize, query: &str) -> CreateEmbed {
@@ -330,6 +504,11 @@ fn pick(images: &[Preview], index: usize, query: &str) -> CreateEmbed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Waker},
+    };
+    use tokio::{sync::oneshot, time::timeout};
 
     #[test]
     fn excludes_mature_unmarked_and_malformed_results() {
@@ -353,6 +532,116 @@ mod tests {
       <a class="iusc" m="{&quot;purl&quot;:&quot;https://www.example.org/1&quot;,&quot;turl&quot;:&quot;https://tse2.mm.bing.net/th?id=test1&amp;pid=Api&quot;,&quot;t&quot;:&quot;Jayson Tatum&#39;s ring&quot;}"></a>
       <a class="iusc" m='{"purl":"https://example.org/dup","turl":"https://tse2.mm.bing.net/th?id=test1&pid=Api"}'></a>
       <a m='{"purl":"https://example.org/2","turl":"https://tse4.mm.bing.net/th/id/test2?pid=Api"}' class="result iusc"></a>"#;
+
+    // Poll exactly once, so tests can hold a lookup open without timers or live providers.
+    fn assert_pending(future: Pin<&mut impl Future>) {
+        assert!(
+            future
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_search_does_not_block_another_query_or_a_cached_hit() {
+        let images = Images::default();
+        let cached = images
+            .lookup("cached", async { bing_previews(CARDS, QUERY) })
+            .await;
+        let (release, wait) = oneshot::channel();
+        let mut slow = Box::pin(images.lookup("red fox", async {
+            wait.await.unwrap();
+            bing_previews(CARDS, QUERY)
+        }));
+        assert_pending(slow.as_mut());
+        let mut duplicate = Box::pin(images.lookup(" Red  FOX ", async {
+            panic!("duplicate provider request");
+        }));
+        assert_pending(duplicate.as_mut());
+
+        let fresh = timeout(
+            Duration::from_secs(1),
+            images.lookup("different", async { bing_previews(CARDS, QUERY) }),
+        )
+        .await
+        .expect("independent query blocked by another lookup");
+        assert_eq!(fresh.len(), 2);
+        let free = images.requests.available_permits();
+        assert_eq!(free, MAX_PARALLEL_LOOKUPS - 1);
+        let reserved = images.requests.acquire_many(free as u32).await.unwrap();
+        let hit = timeout(
+            Duration::from_secs(1),
+            images.lookup("CACHED", async {
+                panic!("cached search hit the provider");
+            }),
+        )
+        .await
+        .expect("cache hit waited for a free network slot");
+        assert!(Arc::ptr_eq(&hit, &cached));
+        drop(reserved);
+        release.send(()).unwrap();
+        let first = slow.await;
+        assert!(Arc::ptr_eq(&first, &duplicate.await));
+        assert!(images.cache.lock().await.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_empty_lookups_can_be_retried() {
+        let images = Images::default();
+        let mut first = Box::pin(images.lookup(QUERY, std::future::pending()));
+        assert_pending(first.as_mut());
+        let mut waiting = Box::pin(images.lookup(QUERY, async { Vec::new() }));
+        assert_pending(waiting.as_mut());
+        drop(first);
+        assert!(
+            timeout(Duration::from_secs(1), waiting)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(images.requests.available_permits(), MAX_PARALLEL_LOOKUPS);
+        assert!(images.cache.lock().await.recent.is_empty());
+
+        let mut abandoned = Box::pin(images.lookup("abandoned", std::future::pending()));
+        assert_pending(abandoned.as_mut());
+        drop(abandoned);
+        let result = images
+            .lookup(QUERY, async { bing_previews(CARDS, QUERY) })
+            .await;
+        assert_eq!(result.len(), 2);
+        assert!(images.cache.lock().await.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cache_evicts_oldest_entries_and_refreshes_expired_results() {
+        let images = Images::default();
+        for n in 0..65 {
+            images
+                .lookup(&n.to_string(), async { bing_previews(CARDS, QUERY) })
+                .await;
+        }
+        {
+            let mut cache = images.cache.lock().await;
+            assert_eq!(cache.recent.len(), 64);
+            let oldest = cache.recent.front_mut().unwrap();
+            assert_eq!(oldest.query, "1");
+            oldest.expires = Instant::now();
+        }
+        assert!(images.lookup("1", async { Vec::new() }).await.is_empty());
+        assert_eq!(images.cache.lock().await.recent.len(), 63);
+    }
+
+    #[tokio::test]
+    async fn late_responses_cannot_shorten_another_requests_cooldown() {
+        let images = Images::default();
+        let now = Instant::now();
+        let longer = now + Duration::from_secs(120);
+        images.bing.extend(longer).await;
+        images.bing.extend(now + Duration::from_secs(5)).await;
+        assert_eq!(*images.bing.0.lock().await, Some(longer));
+        assert!(images.bing.active().await);
+        assert!(!images.openverse.active().await);
+    }
 
     #[test]
     fn keyless_requests_preserve_the_query_and_filter_settings() {
@@ -388,23 +677,21 @@ mod tests {
         let images = Images::default();
         let cards = Provider::Bing.decode(CARDS.as_bytes(), QUERY);
         assert_eq!(cards.len(), 2);
-        let mut cache = images.0.lock().await;
-        cache.bing_until = Some(Instant::now() + Duration::from_secs(60));
-        cache.openverse_until = cache.bing_until;
-        cache.recent.push_back(Hit {
-            query: QUERY.into(),
-            expires: Instant::now() + Duration::from_secs(600),
-            images: cards,
-        });
-        drop(cache);
+        images.lookup(QUERY, async { cards }).await;
+        let until = Instant::now() + Duration::from_secs(60);
+        images.bing.extend(until).await;
+        images.openverse.extend(until).await;
         let client = Client::new();
         for command in ["p!image jayson tatum ring", "p!i #2 Jayson   Tatum ring"] {
-            let Some(porygon_z::Command::Image { query, index }) =
+            let Some(porygon_z::Command::Image { query, index, .. }) =
                 porygon_z::parse(command).unwrap()
             else {
                 panic!()
             };
-            let result = images.search(&client, &query, index).await;
+            let result = images
+                .search(&client, &query, index, UserId::new(1))
+                .await
+                .embed;
             let json = serde_json::to_value(result).unwrap();
             let desc = json["description"].as_str().unwrap();
             assert!(desc.contains("Bing Images") && desc.contains(&google_link(&query)));
@@ -424,11 +711,13 @@ mod tests {
     #[tokio::test]
     async fn unavailable_providers_give_direct_google_search() {
         let images = Images::default();
-        let mut cache = images.0.lock().await;
-        cache.bing_until = Some(Instant::now() + Duration::from_secs(60));
-        cache.openverse_until = cache.bing_until;
-        drop(cache);
-        let embed = images.search(&Client::new(), QUERY, 0).await;
+        let until = Instant::now() + Duration::from_secs(60);
+        images.bing.extend(until).await;
+        images.openverse.extend(until).await;
+        let embed = images
+            .search(&Client::new(), QUERY, 0, UserId::new(1))
+            .await
+            .embed;
         let json = serde_json::to_value(embed).unwrap();
         assert_eq!(
             json["url"],
@@ -436,6 +725,47 @@ mod tests {
         );
         assert!(json["title"].as_str().unwrap().contains(QUERY));
         assert!(json.get("image").is_none_or(|v| v.is_null()));
+    }
+
+    #[tokio::test]
+    async fn navigation_is_private_to_requester_expires_and_uses_safe_originals() {
+        let images = Images::default();
+        images
+            .lookup(QUERY, async { bing_previews(CARDS, QUERY) })
+            .await;
+        let owner = UserId::new(7);
+        let id = images.cache.lock().await.recent[0].id;
+        let key = format!("image:{id}:7:1");
+        assert!(images.navigate(&key, UserId::new(8)).await.is_err());
+        let next = images.navigate(&key, owner).await.unwrap();
+        assert!(
+            serde_json::json!(next.embed)["description"]
+                .as_str()
+                .unwrap()
+                .contains("2/2")
+        );
+        assert!(!serde_json::json!(next.buttons).to_string().contains(QUERY));
+        assert!(
+            images
+                .navigate(&format!("image:{id}:7:2"), owner)
+                .await
+                .is_err()
+        );
+        images.cache.lock().await.recent[0].expires = Instant::now();
+        assert!(images.navigate(&key, owner).await.is_err());
+        for (url, allow) in [
+            ("https://example.org/plain.jpg", true),
+            ("file:///private", false),
+            ("https://localhost/private", false),
+        ] {
+            let mut entry: Image = serde_json::from_value(
+                serde_json::json!({"id":"12345678-1234-abcd-4321-123456789abc","mature":false}),
+            )
+            .unwrap();
+            entry.url = Some(url.into());
+            let preview = entry.preview().unwrap();
+            assert_eq!(preview.original.is_some(), allow);
+        }
     }
 
     #[test]
