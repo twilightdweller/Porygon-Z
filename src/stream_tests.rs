@@ -52,6 +52,80 @@ async fn run_fixture(data: Vec<u8>, capacity: usize) -> Opened {
     start(cmd, String::new(), Some(data), capacity).await
 }
 
+// Keep four independent Songbird inputs live together. Use the production
+// two-start throttle, then decode all four offline as fast as the host allows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FFmpeg and yt-dlp"]
+async fn simultaneous_playback() {
+    use crate::audio::Audio;
+    use tokio::task::JoinSet;
+    const STREAMS: usize = 4;
+    let data = fixture("webm", "libopus");
+    let info = json(&data, "webm", "opus");
+    let audio = Audio::new();
+    let mut starts = JoinSet::new();
+    let then = Instant::now();
+    for _ in 0..STREAMS {
+        let request = info.clone();
+        let engine = audio.clone();
+        starts.spawn(async move {
+            engine
+                .start(run_fixture(request, READ_AHEAD))
+                .await
+                .unwrap()
+        });
+    }
+    let mut live = Vec::new();
+    let mut reserved = 0;
+    while let Some(result) = starts.join_next().await {
+        let (input, _, transfer) = result.unwrap();
+        let transfer = transfer.unwrap();
+        assert_eq!(
+            transfer.capacity,
+            read_ahead(Some(data.len() as u64), READ_AHEAD)
+        );
+        reserved += transfer.capacity;
+        live.push((input, transfer));
+    }
+    assert_eq!(live.len(), STREAMS);
+    assert!(reserved < READ_AHEAD * STREAMS);
+    let startup = then.elapsed();
+    let mut tasks = JoinSet::new();
+    let gate = Arc::new(tokio::sync::Barrier::new(STREAMS));
+    for (mut input, mut transfer) in live {
+        let ready = gate.clone();
+        tasks.spawn(async move {
+            ready.wait().await;
+            let n = tokio::task::spawn_blocking(move || {
+                let track = input.parsed_mut().unwrap();
+                let mut frames = 0;
+                while let Ok(packet) = track.format.next_packet() {
+                    if packet.track_id() == track.track_id {
+                        frames += track.decoder.decode(&packet).unwrap().frames();
+                    }
+                }
+                frames
+            })
+            .await
+            .unwrap();
+            assert!(transfer.finish().await.is_none());
+            (transfer.received(), n)
+        });
+    }
+    let mut total = 0;
+    while let Some(result) = tasks.join_next().await {
+        let (received, frames) = result.unwrap();
+        assert_eq!(received, data.len() as u64);
+        assert!((2_160_000..2_164_096).contains(&frames));
+        total += frames;
+    }
+    println!(
+        "{STREAMS} simultaneous streams: {total} samples, read-ahead capacity {reserved} bytes (fixed {}), startup {startup:?}, decode and finish {:?}",
+        STREAMS * READ_AHEAD,
+        then.elapsed() - startup
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires FFmpeg and yt-dlp"]
 async fn long_streams() {

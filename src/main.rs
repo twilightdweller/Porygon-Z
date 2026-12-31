@@ -10,7 +10,7 @@ mod youtube;
 
 use audio::Audio;
 use images::Images;
-use player::{Action, Player};
+use player::{Action, Inbox, Player};
 use porygon_z::{Command, HELP, catalog, parse};
 use serenity::{
     all::{
@@ -27,10 +27,7 @@ use std::{
     env, fs,
     path::Path,
     process::ExitCode,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
-    },
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::Duration,
 };
 use tokio::sync::{Mutex, OnceCell, mpsc, oneshot};
@@ -38,8 +35,8 @@ use whitelist::{Access, Route};
 
 struct Slot {
     tx: mpsc::Sender<Action>,
+    stop: mpsc::Sender<Action>,
     revoke: oneshot::Sender<()>,
-    active: Arc<AtomicBool>,
 }
 type Players = Arc<Mutex<HashMap<GuildId, Slot>>>;
 
@@ -88,6 +85,7 @@ fn list_files() -> String {
 
 enum Output {
     Text(String),
+    Notice(&'static str),
     Image(Box<images::Page>, Option<u64>),
     Loading,
 }
@@ -103,9 +101,7 @@ impl Bot {
         panel: Option<u64>,
     ) -> Output {
         if !self.limits.lock().await.allow(guild, author, &command) {
-            return Output::Text(
-                "Please wait a few seconds before sending another request.".into(),
-            );
+            return Output::Notice("Please wait a few seconds before sending another request.");
         }
         let text = match command {
             Command::Help => HELP.to_owned(),
@@ -132,26 +128,33 @@ impl Bot {
                     if self.access.approved_server(Some(guild)).await.is_none() {
                         return Output::Text("Access revoked.".into());
                     }
-                    players.retain(|_, slot| !slot.tx.is_closed());
+                    if players.get(&guild).is_some_and(|slot| slot.tx.is_closed()) {
+                        players.remove(&guild);
+                    }
                     if panel.is_some() && !players.contains_key(&guild) {
                         return Output::Text("Those controls are no longer active.".into());
                     }
+                    if command == Command::Stop && !players.contains_key(&guild) {
+                        return Output::Notice("I'm not in voice.");
+                    }
                     let slot = players.entry(guild).or_insert_with(|| {
-                        let (tx, rx) = mpsc::channel(32);
+                        let (tx, stop, inbox) = Inbox::new();
                         let (revoke, signal) = oneshot::channel();
-                        let active = Arc::new(AtomicBool::new(false));
                         let player = Player::new(
                             ctx.clone(),
                             guild,
                             self.manager.clone(),
                             self.audio.clone(),
-                            active.clone(),
                         );
-                        tokio::spawn(player.run(rx, signal, self.players.clone()));
-                        Slot { tx, revoke, active }
+                        tokio::spawn(player.run(inbox, signal, self.players.clone()));
+                        Slot { tx, stop, revoke }
                     });
-                    if slot
-                        .tx
+                    let sender = if command == Command::Stop {
+                        &slot.stop
+                    } else {
+                        &slot.tx
+                    };
+                    if sender
                         .try_send(Action {
                             command,
                             author,
@@ -161,7 +164,7 @@ impl Bot {
                         })
                         .is_err()
                     {
-                        return Output::Text("Voice commands are busy. Try again shortly.".into());
+                        return Output::Notice("Voice commands are busy. Try again shortly.");
                     }
                 }
                 // Never hold the player map lock across a voice connection or network request.
@@ -174,7 +177,7 @@ impl Bot {
                 match response {
                     Ok(Some(text)) => text,
                     Ok(None) => return Output::Loading,
-                    Err(message) => message.into(),
+                    Err(message) => return Output::Notice(message),
                 }
             }
         };
@@ -192,8 +195,14 @@ impl Bot {
     }
 
     async fn admin_command(&self, ctx: &Context, reply: ChannelId, action: Route<'_>) {
-        let _guard = self.admin.lock().await;
         let update = matches!(action, Route::Approve(_) | Route::Revoke(_));
+        // Only serialize approval changes with backup delivery. A slow diagnostics
+        // probe or a long server list must not delay a revocation.
+        let guard = if update {
+            Some(self.admin.lock().await)
+        } else {
+            None
+        };
         let mut response = match action {
             Route::Approve(link) => self.access.approve(&ctx.http, link).await,
             Route::Revoke(link) => match Access::resolve(&ctx.http, link, true).await {
@@ -246,16 +255,7 @@ impl Bot {
                 }
                 chunk
             }
-            Route::Status => {
-                let active = self
-                    .players
-                    .lock()
-                    .await
-                    .values()
-                    .filter(|p| p.active.load(Relaxed))
-                    .count();
-                self.health.status(active)
-            }
+            Route::Status => self.health.status(),
             Route::Diagnostics => {
                 let tools = if youtube::check_tools().await.is_ok() {
                     "available"
@@ -264,8 +264,9 @@ impl Bot {
                 };
                 let audio = self.audio.cooldown_seconds().await;
                 let images = self.images.diagnostics().await;
+                let stats = ops::STATS.lock().unwrap().report();
                 format!(
-                    "YouTube tools {tools}\nProvider cooldowns in seconds\nYouTube {audio}  ·  {images}\n{}",
+                    "YouTube tools {tools}\nProvider cooldowns in seconds\nYouTube {audio}  ·  {images}\n{stats}\n{}",
                     ops::recent()
                 )
             }
@@ -275,6 +276,7 @@ impl Bot {
             ops::record(reason);
             response.push_str(&format!("\n{reason}"));
         }
+        drop(guard);
         send_text(&ctx.http, reply, response).await;
     }
 
@@ -321,6 +323,7 @@ impl Bot {
                 .await;
             let text = match result {
                 Output::Text(text) => text,
+                Output::Notice(reason) => reason.into(),
                 _ => "Starting playback.".to_owned(),
             };
             let _ = button
@@ -426,6 +429,7 @@ impl EventHandler for Bot {
         let mut expiry = None;
         let response = match out {
             Output::Text(text) => response.content(text),
+            Output::Notice(reason) => response.content(reason),
             Output::Image(page, delete_after) => {
                 expiry = delete_after;
                 response.embed(page.embed).components(page.buttons)
@@ -461,13 +465,18 @@ impl EventHandler for Bot {
         };
         let out = match parse(&msg.content) {
             Ok(None) => return,
-            Err(error) => Output::Text(error.to_owned()),
+            Err(error) => Output::Notice(error),
             Ok(Some(command)) => {
                 self.dispatch(&ctx, guild, msg.author.id, reply, command, None)
                     .await
             }
         };
         match out {
+            Output::Notice(reason) => {
+                if self.limits.lock().await.notice(guild, msg.author.id) {
+                    send_text(&ctx.http, reply, reason).await;
+                }
+            }
             Output::Text(text) => send_text(&ctx.http, reply, text).await,
             Output::Image(page, delete_after) => {
                 let request = CreateMessage::new()

@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, VecDeque},
     env,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -16,6 +16,75 @@ use tokio::{
 };
 
 static ERRORS: Mutex<VecDeque<(Instant, &'static str)>> = Mutex::new(VecDeque::new());
+
+// Only totals live here. No queries, titles, users, or per-server history.
+#[derive(Default)]
+pub struct Stats {
+    opened: u64,
+    open_ms: u128,
+    failures: u64,
+    stalled: u64,
+    image_requests: u64,
+    image_hits: u64,
+    active: usize,
+    peak: usize,
+}
+
+pub static STATS: LazyLock<Mutex<Stats>> = LazyLock::new(Mutex::default);
+
+impl Stats {
+    pub fn opened(&mut self, elapsed: Duration) {
+        self.opened += 1;
+        self.open_ms += elapsed.as_millis();
+    }
+
+    pub fn failed(&mut self, stalled: bool) {
+        self.failures += 1;
+        self.stalled += u64::from(stalled);
+    }
+
+    pub fn image(&mut self, hit: bool) {
+        self.image_requests += 1;
+        self.image_hits += u64::from(hit);
+    }
+
+    pub fn report(&self) -> String {
+        let average = self
+            .open_ms
+            .checked_div(u128::from(self.opened))
+            .map_or_else(|| "n/a".into(), |n| format!("{n} ms"));
+        let rate = (self.image_hits * 100)
+            .checked_div(self.image_requests)
+            .map_or_else(|| "n/a".into(), |n| format!("{n}%"));
+        format!(
+            "Since startup\nTracks started {}  |  Mean load {average}\nPlayback failures {} ({} stalled)  |  Peak voice sessions {}\nImage cache hits {}/{} ({rate})",
+            self.opened,
+            self.failures,
+            self.stalled,
+            self.peak,
+            self.image_hits,
+            self.image_requests
+        )
+    }
+}
+
+// Also release the count when a player's task is cancelled.
+pub struct Session;
+
+impl Session {
+    pub fn start() -> Self {
+        let mut stats = STATS.lock().unwrap();
+        stats.active += 1;
+        stats.peak = stats.peak.max(stats.active);
+        Self
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        STATS.lock().unwrap().active -= 1;
+    }
+}
 
 // Never accept provider bodies, search terms, or formatted errors in this history.
 pub fn record(reason: &'static str) {
@@ -42,11 +111,20 @@ pub fn recent() -> String {
 pub struct Limits {
     users: HashMap<(GuildId, UserId), Bucket>,
     servers: HashMap<GuildId, Bucket>,
+    last_sweep: Option<Instant>,
+}
+const WINDOW: Duration = Duration::from_secs(10);
+#[derive(Clone, Copy)]
+enum Cost {
+    Regular,
+    Media,
+    Notice,
 }
 struct Bucket {
     start: Instant,
     total: u16,
     media: u16,
+    notices: u16,
 }
 
 impl Bucket {
@@ -55,9 +133,21 @@ impl Bucket {
             start: now,
             total: 0,
             media: 0,
+            notices: 0,
         }
     }
-    fn permit(&mut self, media: bool, factor: u16) -> bool {
+    fn permit(&mut self, cost: Cost, factor: u16, now: Instant) -> bool {
+        if now.duration_since(self.start) >= WINDOW {
+            *self = Self::fresh(now);
+        }
+        if matches!(cost, Cost::Notice) {
+            if self.notices >= factor {
+                return false;
+            }
+            self.notices += 1;
+            return true;
+        }
+        let media = matches!(cost, Cost::Media);
         if self.total >= 12 * factor || media && self.media >= 5 * factor {
             return false;
         }
@@ -68,30 +158,50 @@ impl Bucket {
 }
 
 impl Limits {
+    pub fn notice(&mut self, guild: GuildId, user: UserId) -> bool {
+        self.admit(guild, user, Cost::Notice, Instant::now())
+    }
+
     pub fn allow(&mut self, guild: GuildId, user: UserId, command: &Command) -> bool {
         if matches!(command, Command::Stop) {
             return true;
-        }
-        let active = |b: &Bucket| b.start.elapsed() < Duration::from_secs(10);
-        self.users.retain(|_, b| active(b));
-        self.servers.retain(|_, b| active(b));
-        if self.users.len() >= 2048 && !self.users.contains_key(&(guild, user)) {
-            return false;
         }
         let media = matches!(
             command,
             Command::Image { .. } | Command::Add(_) | Command::PlayNext(_) | Command::Previous
         );
-        let now = Instant::now();
+        self.admit(
+            guild,
+            user,
+            if media { Cost::Media } else { Cost::Regular },
+            Instant::now(),
+        )
+    }
+
+    fn admit(&mut self, guild: GuildId, user: UserId, cost: Cost, now: Instant) -> bool {
+        // Reset accessed buckets exactly on expiry, sweep unused keys at most once per second.
+        if self
+            .last_sweep
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+        {
+            self.users
+                .retain(|_, b| now.duration_since(b.start) < WINDOW);
+            self.servers
+                .retain(|_, b| now.duration_since(b.start) < WINDOW);
+            self.last_sweep = Some(now);
+        }
+        if self.users.len() >= 2048 && !self.users.contains_key(&(guild, user)) {
+            return false;
+        }
         self.users
             .entry((guild, user))
             .or_insert_with(|| Bucket::fresh(now))
-            .permit(media, 1)
+            .permit(cost, 1, now)
             && self
                 .servers
                 .entry(guild)
                 .or_insert_with(|| Bucket::fresh(now))
-                .permit(media, 5)
+                .permit(cost, 5, now)
     }
 }
 
@@ -111,7 +221,8 @@ impl Health {
             latency: u64::MAX.into(),
         }
     }
-    pub fn status(&self, count: usize) -> String {
+    pub fn status(&self) -> String {
+        let count = STATS.lock().unwrap().active;
         let secs = self.started.elapsed().as_secs();
         let latency = match self.latency.load(Relaxed) {
             u64::MAX => "waiting for heartbeat".to_string(),
@@ -247,6 +358,50 @@ fn memory_mib() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notices_have_separate_user_and_server_limits_and_expire_between_sweeps() {
+        let mut limits = Limits::default();
+        let guild = GuildId::new(1);
+        let now = Instant::now();
+        let user = UserId::new(1);
+        for id in 1..=5 {
+            assert!(limits.admit(guild, UserId::new(id), Cost::Notice, now));
+            assert!(!limits.admit(guild, UserId::new(id), Cost::Notice, now));
+        }
+        assert!(!limits.admit(guild, UserId::new(6), Cost::Notice, now));
+        for _ in 0..5 {
+            assert!(limits.admit(guild, user, Cost::Media, now));
+        }
+        let near = now + WINDOW - Duration::from_millis(5);
+        assert!(!limits.admit(guild, user, Cost::Media, near));
+        assert!(limits.admit(guild, user, Cost::Media, now + WINDOW));
+        assert_eq!(limits.last_sweep, Some(near));
+        assert!(limits.admit(guild, user, Cost::Notice, now + WINDOW));
+        assert!(limits.admit(
+            guild,
+            user,
+            Cost::Regular,
+            now + WINDOW + Duration::from_secs(1)
+        ));
+        assert_eq!(limits.users.len(), 1);
+    }
+
+    #[test]
+    fn telemetry_uses_aggregate_counts_and_handles_no_activity() {
+        let mut stats = Stats::default();
+        assert!(stats.report().contains("0/0 (n/a)"));
+        stats.image(false);
+        stats.image(true);
+        stats.opened(Duration::from_millis(1500));
+        stats.opened(Duration::from_millis(500));
+        stats.failed(true);
+        stats.failed(false);
+        let report = stats.report();
+        assert!(report.contains("Mean load 1000 ms"));
+        assert!(report.contains("1/2 (50%)"));
+        assert!(report.contains("2 (1 stalled)"));
+    }
+
     #[test]
     fn limits_are_local_and_stop_always_works() {
         let mut limits = Limits::default();

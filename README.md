@@ -19,12 +19,14 @@ The same commands are available through Discord's slash menu and the `p!` prefix
 | `/loop` | Repeats a track or the queue. Modes are `off`, `track` and `queue`. |
 | `/volume` | Sets playback volume from 0 to 100% for the current voice session. |
 | `/pause`, `/resume`, `/skip` | Pauses, resumes, or skips the current track. |
-| `/stop` | Clears the queue and disconnects from voice. |
+| `/stop` | Cancels a pending connection or clears the queue and disconnects from voice. |
 | `/image` | Searches up to 10 results. The requester can browse previews. A link opens the original image when available or the source page otherwise. |
 | `/test` | Plays a half-second tone in voice. |
 | `/ping`, `/help` | Checks responsiveness or displays the command list. |
 
-The playback message shows the requester, elapsed time, duration when available, volume and loop mode. Listeners in the same voice channel can use its playback buttons. Each server has a 50-track queue that clears on disconnect or restart.
+The playback message shows the requester, elapsed time, duration when available, volume and loop mode. Progress updates about once a minute. Controls update immediately and `/now` requests the current position. Listeners in the same voice channel can use the buttons. Each server has a 50-track queue that clears on disconnect or restart.
+
+The bot leaves after 60 seconds alone, 90 seconds with an empty queue or 15 minutes paused or rate-limited. During YouTube playback it skips a stalled track after two minutes without progress in either playback or incoming audio.
 
 Image replies stay in the channel by default. The optional `delete_after` setting accepts 10 to 600 seconds. The prefix equivalent is `p!image --delete 60 red panda`.
 
@@ -39,7 +41,7 @@ Server commands and buttons require approval. The following commands work only i
 | `p!unwhitelist <ID or link>` | Revokes approval, clears the queue and disconnects voice. |
 | `p!servers` | Lists installed servers and approval status. |
 | `p!status` | Shows version, uptime, memory, gateway latency and active voice sessions. |
-| `p!diagnostics` | Reports audio tool availability, provider cooldowns and recent errors. |
+| `p!diagnostics` | Reports audio tools, provider cooldowns, average track load time, playback failures, peak voice sessions, image cache hits and recent errors. |
 
 Approvals are saved on disk with a recovery copy. The bot sends a private JSON backup to the owner on first connection and after changes.
 
@@ -48,7 +50,8 @@ Approvals are saved on disk with a recovery copy. The bot sends a private JSON b
 - Rust 2024 edition with Tokio and Serenity. The project builds on Windows and Linux and includes a Dockerfile.
 - Songbird handles Discord voice connections. Symphonia decodes audio.
 - The hosted bot checks its Discord application ID at startup. Independent deployments can set `DISCORD_APPLICATION_ID`. Railway checks `/health` on the assigned port.
-- YouTube audio streams through yt-dlp. The container and Linux playback tests use the same pinned version. Local formats include MP3, WAV, M4A, FLAC, Ogg, Opus, and WebM.
+- YouTube playback uses audio-only HTTPS formats through yt-dlp, with up to 8 MiB of read-ahead per stream. Videos with no supported audio-only format are skipped. Local formats include MP3, WAV, M4A, FLAC, Ogg, Opus, and WebM.
 - Image search uses Bing Images with Openverse as a fallback. Results are cached in memory for 10 minutes.
+- Linux playback tests use the container's pinned yt-dlp version and generated tones, including four concurrent streams. CI reports [known dependency advisories](.github/check_audit.py) and fails on new RustSec findings.
 
 [Terms of Service](TERMS.md) · [Privacy Policy](PRIVACY.md)

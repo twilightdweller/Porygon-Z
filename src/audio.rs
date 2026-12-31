@@ -44,7 +44,7 @@ impl Audio {
         }
     }
 
-    async fn start(&self, lookup: impl Future<Output = Opened>) -> Opened {
+    pub(crate) async fn start(&self, lookup: impl Future<Output = Opened>) -> Opened {
         let _permit = self
             .starts
             .acquire()

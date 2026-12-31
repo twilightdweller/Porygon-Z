@@ -396,8 +396,10 @@ impl Images {
             let now = Instant::now();
             cache.recent.retain(|h| h.expires > now);
             if let Some(hit) = cache.recent.iter().find(|h| h.query == key) {
+                crate::ops::STATS.lock().unwrap().image(true);
                 return Arc::clone(&hit.images);
             }
+            crate::ops::STATS.lock().unwrap().image(false);
             // A lookup with no remaining callers was cancelled before it finished.
             cache.pending.retain(|_, job| Arc::strong_count(job) > 1);
             if cache.pending.len() >= 16 && !cache.pending.contains_key(&key) {

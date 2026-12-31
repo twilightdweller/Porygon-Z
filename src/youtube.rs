@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncSeek, AsyncWriteExt, BufReader, ReadBuf},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeek, AsyncWriteExt, BufReader, ReadBuf},
     process::{Child, Command},
     sync::oneshot,
     task::JoinHandle,
@@ -31,36 +31,87 @@ mod offline_media;
 // Drain the downloader independently of the voice clock. At 160 kbit/s this
 // lets about seven minutes of compressed audio arrive before backpressure.
 const READ_AHEAD: usize = 8 * 1024 * 1024;
+const MIN_READ_AHEAD: usize = 256 * 1024;
+const MAX_LINE: usize = 16 * 1024;
+const AUDIO_FORMAT: &str =
+    "bestaudio[ext=webm][acodec=opus][protocol=https]/bestaudio[protocol=https]";
 
-fn resolver() -> Command {
-    let mut cmd = Command::new("yt-dlp");
-    cmd.kill_on_drop(true)
-        .env_remove("DISCORD_TOKEN")
-        .env_remove("DISCORD_TOKEN_FILE")
-        .stdin(Stdio::null())
-        .args(["--ignore-config", "--no-plugin-dirs", "--no-cache-dir"]);
+fn read_ahead(expected: Option<u64>, ceiling: usize) -> usize {
+    // Keep room for a final adapter chunk. Unknown and long tracks keep the
+    // full window to avoid keeping a slow download open longer than necessary.
+    expected
+        .and_then(|size| usize::try_from(size).ok())
+        .map_or(ceiling, |n| {
+            n.saturating_add(32 * 1024).max(MIN_READ_AHEAD).min(ceiling)
+        })
+}
+
+const TOOL_ENV: &[&str] = &[
+    "PATH",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "SystemRoot",
+    "WINDIR",
+    "PATHEXT",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+fn tool(exe: &str) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.kill_on_drop(true).stdin(Stdio::null()).env_clear();
+    for &key in TOOL_ENV {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     cmd
 }
 
+fn resolver() -> Command {
+    let mut cmd = tool("yt-dlp");
+    cmd.args(["--ignore-config", "--no-plugin-dirs", "--no-cache-dir"]);
+    cmd
+}
+
+async fn version(mut command: Command) -> Option<String> {
+    timeout(Duration::from_secs(5), async {
+        let mut child = command
+            .arg("--version")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()?
+            .take(4097)
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
+        if bytes.len() > 4096 || !child.wait().await.ok()?.success() {
+            return None;
+        }
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub async fn check_tools() -> Result<(), &'static str> {
-    let mut command = resolver();
-    let result = timeout(Duration::from_secs(15), command.arg("--version").output()).await;
-    if !matches!(result, Ok(Ok(ref out)) if out.status.success()) {
+    if version(resolver()).await.is_none() {
         return Err("yt-dlp is unavailable. Run setup or install yt-dlp with its default extras.");
     }
     for (exe, minimum) in [("deno", (2, 3)), ("node", (22, 0))] {
-        let result = Command::new(exe)
-            .env_remove("DISCORD_TOKEN")
-            .env_remove("DISCORD_TOKEN_FILE")
-            .arg("--version")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await;
-        if let Ok(out) = result
-            && out.status.success()
-        {
-            let version = String::from_utf8_lossy(&out.stdout);
+        if let Some(version) = version(tool(exe)).await {
             let mut numbers = version
                 .trim_start_matches("deno ")
                 .trim_start_matches('v')
@@ -82,17 +133,41 @@ pub async fn check_tools() -> Result<(), &'static str> {
 fn stream_command() -> Command {
     let mut cmd = resolver();
     cmd.args([
-        "--no-playlist", "--no-progress", "--js-runtimes", "node",
-        "--retries", "3", "--retry-sleep", "http:exp=1:4",
-        "--fragment-retries", "0", "--extractor-retries", "0",
-        "--socket-timeout", "25", "--encoding", "utf-8",
-        "--buffer-size", "32K", "--no-resize-buffer",
-        "--downloader", "native", "--no-simulate",
-        "-f", "bestaudio[ext=webm][acodec=opus][protocol=https]/bestaudio[protocol=https]/best[protocol=https]",
-        "--print", "before_dl:PZD:%(duration)s:%(id)s",
-        "--print", "before_dl:PZ:%(title)j", "--print", "before_dl:PZB:%(filesize)s",
-        "--output", "-",
-    ]).stdout(Stdio::piped()).stderr(Stdio::piped());
+        "--no-playlist",
+        "--no-progress",
+        "--js-runtimes",
+        "node",
+        "--retries",
+        "3",
+        "--retry-sleep",
+        "http:exp=1:4",
+        "--fragment-retries",
+        "0",
+        "--extractor-retries",
+        "0",
+        "--socket-timeout",
+        "25",
+        "--encoding",
+        "utf-8",
+        "--buffer-size",
+        "32K",
+        "--no-resize-buffer",
+        "--downloader",
+        "native",
+        "--no-simulate",
+        "-f",
+        AUDIO_FORMAT,
+        "--print",
+        "before_dl:PZD:%(duration)s:%(id)s",
+        "--print",
+        "before_dl:PZB:%(filesize)s",
+        "--print",
+        "before_dl:PZ:%(title)j",
+        "--output",
+        "-",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     cmd
 }
 
@@ -106,6 +181,8 @@ pub struct Transfer {
     received: Arc<AtomicU64>,
     started: Instant,
     diagnostic: bool,
+    #[cfg(test)]
+    capacity: usize,
 }
 
 const TRUNCATED: &str =
@@ -191,6 +268,10 @@ impl Report {
 }
 
 impl Transfer {
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
+
     pub async fn finish(&mut self) -> Option<Failure> {
         let status = timeout(Duration::from_secs(1), self.child.wait())
             .await
@@ -286,18 +367,53 @@ fn classify(line: &str) -> Failure {
     )
 }
 
-type TrackInfo = (String, Option<Duration>, Option<String>);
+type TrackInfo = (String, Option<Duration>, Option<String>, Option<u64>);
+
+// Always drain stderr, including oversized and malformed lines. Truncating
+// a line into multiple records could accidentally reinterpret its suffix.
+async fn next_record<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    bytes: &mut Vec<u8>,
+) -> io::Result<bool> {
+    bytes.clear();
+    let mut oversized = false;
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(!oversized && !bytes.is_empty());
+        }
+        let end = buf.iter().position(|&b| b == b'\n');
+        let n = end.unwrap_or(buf.len());
+        oversized |= bytes.len() + n > MAX_LINE;
+        if !oversized {
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        reader.consume(n + usize::from(end.is_some()));
+        if end.is_some() {
+            if !oversized {
+                return Ok(true);
+            }
+            oversized = false;
+            bytes.clear();
+        }
+    }
+}
 
 async fn read_messages(
     stderr: impl AsyncRead + Unpin,
     title: oneshot::Sender<TrackInfo>,
 ) -> Report {
-    let mut lines = BufReader::new(stderr).lines();
+    let mut reader = BufReader::new(stderr);
+    let mut bytes = Vec::with_capacity(512);
     let mut title = Some(title);
     let mut duration = None;
     let mut video = None;
     let mut report = Report::default();
-    while let Ok(Some(line)) = lines.next_line().await {
+    while let Ok(true) = next_record(&mut reader, &mut bytes).await {
+        let Ok(line) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let line = line.trim_end_matches('\r');
         if let Some(raw) = line.strip_prefix("PZD:") {
             if let Some((seconds, id)) = raw.split_once(':') {
                 duration = seconds
@@ -317,10 +433,10 @@ async fn read_messages(
             if let Ok(text) = serde_json::from_str::<String>(raw)
                 && let Some(tx) = title.take()
             {
-                let _ = tx.send((text, duration, video.take()));
+                let _ = tx.send((text, duration, video.take(), report.expected));
             }
         } else if line.starts_with("ERROR:") {
-            report.error(&line);
+            report.error(line);
         }
     }
     report
@@ -401,6 +517,8 @@ async fn start(
         received: Arc::new(AtomicU64::new(0)),
         started: Instant::now(),
         diagnostic: fixture.is_some(),
+        #[cfg(test)]
+        capacity,
     };
     if let Some(data) = fixture {
         let mut stdin = transfer.child.stdin.take().ok_or(missing)?;
@@ -422,6 +540,16 @@ async fn start(
                 .unwrap_or(Failure::Skip("YouTube returned no audio for that video.")));
         }
     }
+    let (title, duration, video, expected) = timeout(Duration::from_millis(250), rx)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or((fallback, None, None, None));
+    let capacity = read_ahead(expected, capacity);
+    #[cfg(test)]
+    {
+        transfer.capacity = capacity;
+    }
     let stream =
         AsyncAdapterStream::new(Box::new(Pipe(stdout, transfer.received.clone())), capacity);
     let source = Input::Live(
@@ -434,11 +562,6 @@ async fn start(
         Ok(input) => input,
         Err(err) => return Err(transfer.finish().await.unwrap_or(err)),
     };
-    let (title, duration, video) = timeout(Duration::from_millis(250), rx)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or((fallback, None, None));
     transfer.duration = duration;
     transfer.video = video;
     Ok((input, title, Some(Box::new(transfer))))
@@ -492,6 +615,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn media_tools_inherit_only_runtime_settings() {
+        for cmd in [resolver(), tool("node"), tool("deno")] {
+            let vars: Vec<_> = cmd
+                .as_std()
+                .get_envs()
+                .filter(|(_, v)| v.is_some())
+                .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
+                .collect();
+            assert!(vars.iter().any(|key| key == "PATH"));
+            assert!(vars.iter().all(|key| {
+                TOOL_ENV
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(key))
+            }));
+            assert!(
+                !vars
+                    .iter()
+                    .any(|key| key.starts_with("DISCORD_") || key.starts_with("RAILWAY_"))
+            );
+        }
+    }
+
+    #[test]
+    fn limits_buffer_capacity_and_never_requests_a_video_format() {
+        assert_eq!(read_ahead(None, READ_AHEAD), READ_AHEAD);
+        assert_eq!(read_ahead(Some(u64::MAX), READ_AHEAD), READ_AHEAD);
+        assert_eq!(read_ahead(Some(48_044), READ_AHEAD), MIN_READ_AHEAD);
+        assert_eq!(read_ahead(Some(800_000), READ_AHEAD), 832_768);
+        assert_eq!(read_ahead(Some(800_000), MIN_READ_AHEAD), MIN_READ_AHEAD);
+        assert!(
+            AUDIO_FORMAT
+                .split('/')
+                .all(|s| s.starts_with("bestaudio[") && s.contains("[protocol=https]"))
+        );
+    }
+
+    #[tokio::test]
+    async fn stderr_skips_whole_oversize_and_invalid_lines_and_keeps_draining() {
+        let mut input = b"ERROR: HTTP Error 429".to_vec();
+        input.extend(vec![b'x'; MAX_LINE * 5]);
+        input.extend_from_slice(
+            b"PZ:\"bad\"\n\xff\nPZB:987654\r\nPZ:\"valid\"\r\nERROR: HTTP Error 403",
+        );
+        let (tx, rx) = oneshot::channel();
+        let report = read_messages(input.as_slice(), tx).await;
+        let (title, _, _, bytes) = rx.await.unwrap();
+        assert_eq!(title, "valid");
+        assert_eq!(bytes, Some(987654));
+        assert_eq!(report.status, Some(403));
+        assert!(matches!(report.failure, Some(Failure::Skip(_))));
+    }
+
+    #[test]
     fn accepts_only_canonical_video_or_single_search() {
         assert!(allowed("https://www.youtube.com/watch?v=T3stID___01"));
         assert!(allowed("ytsearch1:rain sounds"));
@@ -535,7 +711,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         let source = b"PZD:125.5:Abc123_-456\nPZ:\"Title\"\n";
         read_messages(&source[..], tx).await;
-        let (title, duration, url) = rx.await.unwrap();
+        let (title, duration, url, _) = rx.await.unwrap();
         assert_eq!(title, "Title");
         assert_eq!(duration, Some(Duration::from_millis(125500)));
         assert_eq!(
@@ -544,7 +720,7 @@ mod tests {
         );
         let (tx, rx) = oneshot::channel();
         read_messages(&b"PZD:NaN:invalid\nPZ:\"Live\"\n"[..], tx).await;
-        assert_eq!(rx.await.unwrap(), ("Live".to_owned(), None, None));
+        assert_eq!(rx.await.unwrap(), ("Live".to_owned(), None, None, None));
     }
 
     #[tokio::test]
