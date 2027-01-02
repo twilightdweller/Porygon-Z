@@ -20,6 +20,9 @@ jobs:
       - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
         with:
           tool: cargo-audit@0.23.0
-      - name: Check locked Rust dependencies against advisories
+      - name: Test advisory policy
+        working-directory: ${{ runner.temp }}
+        run: python3 -I -B -m unittest discover -s "$GITHUB_WORKSPACE/.github" -p 'test_*.py'
+      - name: Check Linux and Windows dependencies against advisories
         working-directory: ${{ runner.temp }}
         run: python3 -I "$GITHUB_WORKSPACE/.github/check_audit.py"
