@@ -176,11 +176,15 @@ enum Provider {
 pub(crate) struct Cooldown(Mutex<Option<Instant>>);
 
 impl Cooldown {
+    pub(crate) async fn remaining_seconds(&self) -> u64 {
+        self.0.lock().await.map_or(0, |until| {
+            let remaining = until.saturating_duration_since(Instant::now());
+            remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)
+        })
+    }
+
     pub(crate) async fn active(&self) -> bool {
-        self.0
-            .lock()
-            .await
-            .is_some_and(|until| until > Instant::now())
+        self.remaining_seconds().await > 0
     }
 
     pub(crate) async fn extend(&self, until: Instant) {
@@ -192,22 +196,26 @@ impl Cooldown {
 
 impl Provider {
     fn request(self, client: &Client, query: &str) -> RequestBuilder {
-        match self {
-            Self::Bing => client.get("https://www.bing.com/images/async").query(&[
-                ("q", query),
-                ("mmasync", "1"),
-                ("first", "1"),
-                ("count", "20"),
-                ("adlt", "strict"),
-                ("setlang", "en"),
-                ("cc", "US"),
-            ]),
-            Self::Openverse => client.get("https://api.openverse.org/v1/images/").query(&[
-                ("q", query),
-                ("page_size", "10"),
-                ("mature", "false"),
-            ]),
+        let url = match self {
+            Self::Bing => Url::parse_with_params(
+                "https://www.bing.com/images/async",
+                [
+                    ("q", query),
+                    ("mmasync", "1"),
+                    ("first", "1"),
+                    ("count", "20"),
+                    ("adlt", "strict"),
+                    ("setlang", "en"),
+                    ("cc", "US"),
+                ],
+            ),
+            Self::Openverse => Url::parse_with_params(
+                "https://api.openverse.org/v1/images/",
+                [("q", query), ("page_size", "10"), ("mature", "false")],
+            ),
         }
+        .expect("fixed image search endpoint");
+        client.get(url)
     }
 
     fn decode(self, body: &[u8], query: &str) -> Vec<Preview> {
@@ -318,15 +326,10 @@ impl Default for Images {
 
 impl Images {
     pub async fn diagnostics(&self) -> String {
-        async fn remaining(cd: &Cooldown) -> u64 {
-            cd.0.lock().await.map_or(0, |until| {
-                until.saturating_duration_since(Instant::now()).as_secs()
-            })
-        }
         format!(
             "Bing {}  ·  Openverse {}",
-            remaining(&self.bing).await,
-            remaining(&self.openverse).await
+            self.bing.remaining_seconds().await,
+            self.openverse.remaining_seconds().await
         )
     }
 
