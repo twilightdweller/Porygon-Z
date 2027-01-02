@@ -276,9 +276,10 @@ impl Bot {
                 };
                 let audio = self.audio.cooldown_seconds().await;
                 let images = self.images.diagnostics().await;
+                let cards = self.cards.diagnostics().await;
                 let stats = ops::STATS.lock().unwrap().report();
                 format!(
-                    "YouTube tools {tools}\nProvider cooldowns in seconds\nYouTube {audio}  ·  {images}\n{stats}\n{}",
+                    "YouTube tools {tools}\nProvider cooldowns in seconds\nYouTube {audio}  ·  {images}  ·  {cards}\n{stats}\n{}",
                     ops::recent()
                 )
             }
@@ -313,10 +314,17 @@ impl Bot {
             return;
         };
         let response = if key.starts_with("card:") {
-            if !self.limits.lock().await.allow(guild, user, &Command::Ping) {
+            let selection = self.cards.select(key, user).await;
+            let needs_fetch = selection.as_ref().is_ok_and(cards::Selection::needs_fetch);
+            if !self
+                .limits
+                .lock()
+                .await
+                .allow_request(guild, user, needs_fetch)
+            {
                 private("Please wait a few seconds before browsing again.")
             } else {
-                match self.cards.select(key, user).await {
+                match selection {
                     Err(reason) => private(reason),
                     Ok(selected) => {
                         if button.defer(&ctx.http).await.is_err() {
@@ -338,7 +346,7 @@ impl Bot {
                 }
             }
         } else if key.starts_with("image:") {
-            if !self.limits.lock().await.allow(guild, user, &Command::Ping) {
+            if !self.limits.lock().await.allow_request(guild, user, false) {
                 private("Please wait a few seconds before browsing again.")
             } else {
                 match self.images.navigate(key, user).await {
@@ -561,7 +569,7 @@ async fn run() -> Result<(), &'static str> {
         .user_agent(concat!(
             "Porygon-Z/",
             env!("CARGO_PKG_VERSION"),
-            " (Discord voice and image search)"
+            " (Discord voice, image and card search)"
         ))
         .build()
         .map_err(|_| "Could not initialize HTTPS.")?;

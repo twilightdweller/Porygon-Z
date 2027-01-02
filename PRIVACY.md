@@ -1,6 +1,6 @@
 # Porygon-Z Privacy Policy
 
-Effective December 31, 2026
+Effective January 1, 2027
 
 This policy covers the hosted Porygon-Z Discord bot (application ID `1168239152068837466`), operated by `@kinghaz` on Discord. If someone else hosts a copy of the code, that operator controls how their copy handles data.
 
@@ -33,7 +33,7 @@ The bot does not add Discord user IDs to media searches. Information you put in 
 - The bot keeps working server and voice state in memory during operation. Queues hold up to 50 items per server. The live queue includes requester IDs. Completed tracks can repeat when looping is enabled. The previous track stays available for replay during the voice session. Leaving voice clears that session. Temporary request counters use user and server IDs for 10-second limits and expire on subsequent requests or restart. Restarting the process clears its memory, including queues and search results.
 - The shared image cache holds up to 64 successful searches and their results in memory. Entries expire after 10 minutes and are removed on a subsequent search, eviction or restart. The bot does not maintain a persistent search history or media archive.
 - The card cache holds up to 32 search terms and their results in memory for 10 minutes. Expired entries are removed on the next card search, eviction or restart. Card buttons include the requester's Discord ID to limit browsing. The bot does not send that ID to TCGdex.
-- The owner can see installed server names and IDs, approval status, bot health, provider cooldowns and up to eight recent error summaries. These summaries stay in memory until replaced or the bot restarts. Aggregate counts of track starts, playback failures, stalled streams, peak voice sessions and image cache hits, along with average track load time, reset on restart. These counters contain no user or server IDs. Diagnostics may include server counts, a channel ID if a reply fails, error codes, timing and transfer sizes. The bot does not write message text, search terms or playback links to its routine logs. Railway controls log retention under its hosting plan.
+- The owner can see installed server names and IDs, approval status, bot health, provider cooldowns and up to eight recent error summaries. These summaries stay in memory until replaced or the bot restarts. Aggregate counts of track starts, playback failures, stalled streams, peak voice sessions, image cache hits and failed or skipped card requests, along with average track load time, reset on restart. These counters contain no user or server IDs. Diagnostics may include server counts, a channel ID if a reply fails, error codes, timing and transfer sizes. The bot does not write message text, search terms or playback links to its routine logs. Railway controls log retention under its hosting plan.
 - Discord messages can remain visible after playback stops or the bot leaves. Deleting a command does not automatically remove the bot's reply or a queued request.
 
 ## Your choices and requests

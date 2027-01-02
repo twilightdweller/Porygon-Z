@@ -174,6 +174,10 @@ impl Limits {
                 | Command::PlayNext(_)
                 | Command::Previous
         );
+        self.allow_request(guild, user, media)
+    }
+
+    pub fn allow_request(&mut self, guild: GuildId, user: UserId, media: bool) -> bool {
         self.admit(
             guild,
             user,

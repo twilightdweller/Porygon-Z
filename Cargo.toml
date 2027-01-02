@@ -1,9 +1,9 @@
 [package]
 name = "porygon-z"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 publish = false
-description = "A small Discord voice and image search bot"
+description = "Discord voice playback, image search and Pokémon card lookup"
 
 [dependencies]
 rand = "0.9"
@@ -13,6 +13,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serenity = { version = "=0.12.5", default-features = false, features = ["cache", "client", "gateway", "model", "native_tls_backend", "voice"] }
 songbird = { version = "=0.6.1", default-features = false, features = ["driver", "gateway", "native", "serenity", "tungstenite"] }
+# Keep this on Songbird's Symphonia line so these codecs reach its decoder.
 symphonia = { version = "0.5", default-features = false, features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "process", "signal", "io-util", "net"] }
 

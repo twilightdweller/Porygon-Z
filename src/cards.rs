@@ -1,5 +1,6 @@
 //! English Pokémon TCG cards. Only contact TCGdex and only send data needed for a lookup.
 use crate::images::{Cooldown, Page};
+use crate::ops;
 use porygon_z::safe_text;
 use reqwest::{Client, RequestBuilder, StatusCode, Url, header::RETRY_AFTER};
 use serde::Deserialize;
@@ -14,6 +15,7 @@ use tokio::{
 const API: &str = "https://api.tcgdex.net/v2/en/cards";
 const EXPIRED: &str = "Those results expired. Run /card again.";
 const UNAVAILABLE: &str = "TCGdex is unavailable. Try again shortly.";
+const BUSY: &str = "Card search is busy. Try again shortly.";
 const MAX_BODY: usize = 256 * 1024;
 const CACHE_LIMIT: usize = 32;
 
@@ -37,6 +39,7 @@ pub struct Cards {
     recent: Mutex<VecDeque<Arc<Search>>>,
     requests: Semaphore,
     cooldown: Cooldown,
+    failures: std::sync::Mutex<Failures>,
 }
 
 impl Default for Cards {
@@ -45,7 +48,67 @@ impl Default for Cards {
             recent: Mutex::default(),
             requests: Semaphore::new(3),
             cooldown: Cooldown::default(),
+            failures: std::sync::Mutex::default(),
         }
+    }
+}
+
+#[derive(Debug)]
+enum Failure {
+    Busy,
+    Cooldown,
+    Timeout,
+    Throttled,
+    Unavailable,
+}
+
+impl From<reqwest::Error> for Failure {
+    fn from(error: reqwest::Error) -> Self {
+        // A reqwest error can contain the full query URL. Retain only its category.
+        if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Unavailable
+        }
+    }
+}
+
+#[derive(Default)]
+struct Failures {
+    busy: u64,
+    cooldown: u64,
+    timeouts: u64,
+    throttled: u64,
+    other: u64,
+}
+
+impl Failures {
+    fn record(&mut self, failure: Failure) -> &'static str {
+        // Local rejections never reached the provider. Don't flood recent errors with retries.
+        let reason = match failure {
+            Failure::Busy => {
+                self.busy += 1;
+                return BUSY;
+            }
+            Failure::Cooldown => {
+                self.cooldown += 1;
+                return UNAVAILABLE;
+            }
+            Failure::Timeout => {
+                self.timeouts += 1;
+                "TCGdex timed out."
+            }
+            Failure::Throttled => {
+                self.throttled += 1;
+                "TCGdex rate limited a request."
+            }
+            Failure::Unavailable => {
+                self.other += 1;
+                "TCGdex request or response failed."
+            }
+        };
+        ops::record(reason);
+        UNAVAILABLE
     }
 }
 
@@ -150,20 +213,42 @@ pub struct Selection {
     user: UserId,
 }
 
+impl Selection {
+    pub fn needs_fetch(&self) -> bool {
+        // A selected search stays alive even after eviction. Its details never revert to empty.
+        !self.search.results.get().expect("validated search")[self.index]
+            .details
+            .initialized()
+    }
+}
+
 impl Cards {
-    async fn fetch(&self, request: RequestBuilder) -> Result<Vec<u8>, &'static str> {
-        let _permit = self
-            .requests
-            .try_acquire()
-            .map_err(|_| "Card search is busy. Try again shortly.")?;
-        if self.cooldown.active().await {
-            return Err(UNAVAILABLE);
-        }
-        let mut response = request
-            .timeout(Duration::from_secs(7))
-            .send()
+    pub async fn diagnostics(&self) -> String {
+        let seconds = self.cooldown.remaining_seconds().await;
+        let f = self.failures.lock().unwrap();
+        format!(
+            "TCGdex {seconds}\nTCGdex since startup\nTimeouts {}  |  Rate limits {}  |  Other failures {}\nSkipped during cooldown {}  |  Busy {}",
+            f.timeouts, f.throttled, f.other, f.cooldown, f.busy
+        )
+    }
+
+    async fn fetch<T>(
+        &self,
+        request: RequestBuilder,
+        decode: impl FnOnce(&[u8]) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        self.read(request)
             .await
-            .map_err(|_| UNAVAILABLE)?;
+            .and_then(|body| decode(&body).map_err(|_| Failure::Unavailable))
+            .map_err(|error| self.failures.lock().unwrap().record(error))
+    }
+
+    async fn read(&self, request: RequestBuilder) -> Result<Vec<u8>, Failure> {
+        let _permit = self.requests.try_acquire().map_err(|_| Failure::Busy)?;
+        if self.cooldown.active().await {
+            return Err(Failure::Cooldown);
+        }
+        let mut response = request.timeout(Duration::from_secs(7)).send().await?;
         if matches!(
             response.status(),
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
@@ -178,14 +263,17 @@ impl Cards {
             self.cooldown
                 .extend(Instant::now() + Duration::from_secs(seconds.into()))
                 .await;
+            if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                return Err(Failure::Throttled);
+            }
         }
         if !response.status().is_success() {
-            return Err(UNAVAILABLE);
+            return Err(Failure::Unavailable);
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| UNAVAILABLE)? {
+        while let Some(chunk) = response.chunk().await? {
             if body.len() + chunk.len() > MAX_BODY {
-                return Err(UNAVAILABLE);
+                return Err(Failure::Unavailable);
             }
             body.extend_from_slice(&chunk);
         }
@@ -227,9 +315,10 @@ impl Cards {
         let search = self.entry(query).await;
         let cards = search
             .results
-            .get_or_try_init(|| async {
-                let body = self.fetch(client.get(list_url(query))).await?;
-                parse_cards(&body, &search.key)
+            .get_or_try_init(|| {
+                self.fetch(client.get(list_url(query)), |body| {
+                    parse_cards(body, &search.key)
+                })
             })
             .await?;
         if cards.is_empty() {
@@ -285,9 +374,10 @@ impl Cards {
         let card = &cards[index];
         let info = card
             .details
-            .get_or_try_init(|| async {
-                let body = self.fetch(client.get(format!("{API}/{}", card.id))).await?;
-                details(&body, &card.id)
+            .get_or_try_init(|| {
+                self.fetch(client.get(format!("{API}/{}", card.id)), |body| {
+                    details(body, &card.id)
+                })
             })
             .await;
         let mut embed = CreateEmbed::new()
@@ -336,6 +426,8 @@ impl Cards {
 mod tests {
     use super::*;
     use serde_json::json;
+    use serenity::all::GuildId;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const SAMPLE: &[u8] = br#"[
       {"id":"x-1","name":"Porygon-Z G","image":"https://assets.tcgdex.net/en/pl/pl4/26"},
@@ -436,12 +528,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn card_navigation_shares_media_limits_only_until_details_are_cached() {
+        let cards = Cards::default();
+        let search = cards.entry("Porygon-Z").await;
+        let rows = parse_cards(SAMPLE, &search.key).unwrap();
+        assert!(search.results.set(rows).is_ok());
+        let guild = GuildId::new(12);
+        let user = UserId::new(3);
+        let key = format!("card:{}:{user}:0", search.id);
+        let selected = cards.select(&key, user).await.unwrap();
+        assert!(selected.needs_fetch());
+        let mut limits = ops::Limits::default();
+        let command = porygon_z::parse("p!card Porygon-Z").unwrap().unwrap();
+        for _ in 0..4 {
+            assert!(limits.allow(guild, user, &command));
+        }
+        assert!(limits.allow_request(guild, user, selected.needs_fetch()));
+        assert!(!limits.allow(guild, user, &command));
+        assert!(!limits.allow_request(guild, user, selected.needs_fetch()));
+        search.results.get().unwrap()[0]
+            .details
+            .set("cached".into())
+            .unwrap();
+        assert!(!selected.needs_fetch());
+        for _ in 0..7 {
+            assert!(limits.allow_request(guild, user, selected.needs_fetch()));
+        }
+        assert!(!limits.allow_request(guild, user, selected.needs_fetch()));
+        assert!(limits.allow(guild, user, &porygon_z::Command::Stop));
+    }
+
+    #[tokio::test]
+    async fn provider_errors_are_counted_once_and_cooldowns_skip_the_network() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (status, throttles, failures) in [(429, 1, 0), (503, 0, 1), (200, 0, 1)] {
+            let cards = Cards::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/?q=private-query", listener.local_addr().unwrap());
+            let reply = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+                let wire = format!(
+                    "HTTP/1.1 {status} Test\r\nRetry-After: 60\r\nContent-Length: 12\r\nConnection: close\r\n\r\nprivate-body"
+                );
+                socket.write_all(wire.as_bytes()).await.unwrap();
+            };
+            let lookup = || cards.fetch(client.get(&url), |body| details(body, "x-1"));
+            let (result, _) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(lookup(), reply)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result, Err(UNAVAILABLE));
+            if status != 200 {
+                assert!(cards.cooldown.active().await);
+                assert_eq!(lookup().await, Err(UNAVAILABLE));
+            }
+            let report = cards.diagnostics().await;
+            assert!(report.contains(&format!(
+                "Rate limits {throttles}  |  Other failures {failures}"
+            )));
+            assert!(report.contains(&format!(
+                "Skipped during cooldown {}",
+                u8::from(status != 200)
+            )));
+            assert!(!report.contains("private-"));
+            assert!(!ops::recent().contains("private-"));
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_and_timeout_are_separate_from_http_failures() {
+        let cards = Cards::default();
+        // A local listener completes the TCP handshake but never sends an HTTP reply.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/?q=private-timeout",
+            listener.local_addr().unwrap()
+        );
+        let client = Client::builder()
+            .no_proxy()
+            .read_timeout(Duration::from_millis(150))
+            .build()
+            .unwrap();
+        let permits = cards.requests.acquire_many(3).await.unwrap();
+        assert_eq!(cards.fetch(client.get(&url), |_| Ok(())).await, Err(BUSY));
+        drop(permits);
+        assert_eq!(
+            cards.fetch(client.get(&url), |_| Ok(())).await,
+            Err(UNAVAILABLE)
+        );
+        assert!(!ops::recent().contains("private-timeout"));
+        let failures = cards.failures.lock().unwrap();
+        assert_eq!(
+            (failures.timeouts, failures.busy, failures.other),
+            (1, 1, 0)
+        );
+    }
+
+    #[tokio::test]
     #[ignore = "optional live TCGdex smoke test, excluded from offline media CI"]
     async fn tcgdex_live() {
         let cards = Cards::default();
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Porygon-Z/0.5.1 (Discord card search)")
+            .user_agent(concat!(
+                "Porygon-Z/",
+                env!("CARGO_PKG_VERSION"),
+                " (Discord card search)"
+            ))
             .build()
             .unwrap();
         let user = UserId::new(1);

@@ -1,6 +1,6 @@
 # Porygon-Z
 
-Porygon-Z is a Discord bot written in Rust. It plays audio in voice channels, maintains a separate queue for each server, and searches for images.
+Porygon-Z is a Discord bot written in Rust. It plays audio in voice channels, maintains a separate queue for each server, and searches for images and Pokémon cards.
 
 The [Rust library](src/lib.rs) exposes the command parser, media validation, and queue logic separately from the Discord client. Other projects can use those components independently.
 
@@ -33,6 +33,8 @@ Image replies stay in the channel by default. The optional `delete_after` settin
 
 Card searches use [TCGdex](https://tcgdex.dev/). `p!card Porygon-Z` searches by name, `p!card #2 Porygon-Z` opens the second result and `p!card base1-4` selects a specific printing. The slash command takes a `query` and an optional `result` number. Previews include the set, collector number, type, HP, rarity and illustrator when available.
 
+Card searches and uncached card previews share the media limit of five requests per user and 25 per server every 10 seconds. Browsing cached details counts only toward the regular command limit.
+
 ## Server access
 
 Server commands and buttons require approval. The following commands work only in direct messages from the application owner.
@@ -44,7 +46,7 @@ Server commands and buttons require approval. The following commands work only i
 | `p!unwhitelist <ID or link>` | Revokes approval, clears the queue and disconnects voice. |
 | `p!servers` | Lists installed servers and approval status. |
 | `p!status` | Shows version, uptime, memory, gateway latency and active voice sessions. |
-| `p!diagnostics` | Reports audio tools, provider cooldowns, average track load time, playback failures, peak voice sessions, image cache hits and recent errors. |
+| `p!diagnostics` | Shows audio tool status, provider cooldowns, playback metrics, image cache hits, TCGdex failure and skip counts, and recent errors. |
 
 Approvals are saved on disk with a recovery copy. The bot sends a private JSON backup to the owner on first connection and after changes.
 
@@ -55,6 +57,7 @@ Approvals are saved on disk with a recovery copy. The bot sends a private JSON b
 - The hosted bot checks its Discord application ID at startup. Independent deployments can set `DISCORD_APPLICATION_ID`. Railway checks `/health` on the assigned port.
 - YouTube playback uses audio-only HTTPS formats through yt-dlp, with up to 8 MiB of read-ahead per stream. Videos with no supported audio-only format are skipped. Local formats include MP3, WAV, M4A, FLAC, Ogg, Opus, and WebM.
 - Image search uses Bing Images with Openverse as a fallback. Results are cached in memory for 10 minutes.
-- Linux playback tests use the container's pinned yt-dlp version and generated tones, including four concurrent streams. CI reports [known dependency advisories](.github/check_audit.py) and fails on new RustSec findings.
+- Linux playback tests use the container's pinned yt-dlp version and generated tones, including four concurrent streams.
+- CI checks [known dependency advisories](.github/check_audit.py) against the Linux and Windows builds. New RustSec findings and known lockfile-only findings that enter either build fail the check.
 
 [Terms of Service](TERMS.md) · [Privacy Policy](PRIVACY.md)
